@@ -440,6 +440,11 @@ MODULE OPV16;
         IF w = 2 THEN Line3("LD", R1, R2, 1) END
     | OPT.Nmop:
         l := n^.left;
+        IF n^.subcl = OPT.adr THEN
+          (* SYSTEM.ADR(x): the address of the designator, not its value *)
+          Addr(l, R0);
+          RETURN
+        END;
         Expr(l);
         CASE n^.subcl OF
         | OPS.minus:
@@ -457,6 +462,18 @@ MODULE OPV16;
         END
     | OPT.Ndop:
         l := n^.left; r := n^.right;
+        IF n^.subcl = OPT.lsh THEN
+          (* SYSTEM.LSH(x, n) is a two-operand node, but SL takes a 4-bit
+             constant count, so the count is never evaluated as an expression *)
+          IF (r # NIL) & (r^.class = OPT.Nconst) &
+             (OPM.Longint(r^.conval^.intval) >= 0) &
+             (OPM.Longint(r^.conval^.intval) <= 15) THEN
+            Expr(l);
+            Line2Imm("SL", R0, OPM.Longint(r^.conval^.intval))
+          ELSE
+            Unsupported("LSH with a variable count", n)
+          END
+        ELSE
         w := l^.typ^.size;
         IF r^.typ^.size > w THEN w := r^.typ^.size END;
         ExprWide(l, w);
@@ -498,6 +515,7 @@ MODULE OPV16;
           | OPS.geq:   Less(R2, R0); Line2Imm("XOR", R0, 0)
           ELSE Unsupported("binary operator", n)
           END
+        END
         END
     | OPT.Ncall:
         Call(n)
@@ -619,6 +637,21 @@ MODULE OPV16;
             IF w = 2 THEN Pop2To(R0, R1) ELSE Pop(R0) END;
             Line3("ST", R0, R2, 0);
             IF w = 2 THEN Line3("ST", R1, R2, 1) END
+          ELSIF n^.subcl = OPT.getfn THEN
+            (* SYSTEM.GET(address, var): var := Mem[address] *)
+            Expr(n^.right);
+            Push(R0);
+            Addr(n^.left, R2);
+            Pop(R0);
+            Line3("LD", R1, R0, 0);
+            Line3("ST", R1, R2, 0)
+          ELSIF n^.subcl = OPT.putfn THEN
+            (* SYSTEM.PUT(address, value): Mem[address] := value *)
+            Expr(n^.left);
+            Push(R0);
+            Expr(n^.right);
+            Pop(R1);
+            Line3("ST", R0, R1, 0)
           ELSIF n^.subcl = OPT.newfn THEN
             IF (n^.left^.typ^.BaseTyp = NIL) OR
                (n^.left^.typ^.BaseTyp^.comp IN {OPT.Array, OPT.DynArr}) THEN
