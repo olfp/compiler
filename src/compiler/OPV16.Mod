@@ -57,8 +57,15 @@ MODULE OPV16;
     (* object^.linkadr, which the C backend uses for its own purposes *)
     DSabs = 1; FPplus = 2; FPminus = 3;
 
+  CONST
+    MaxDesc = 16;
+
   VAR
     dataEnd: LONGINT;    (* cells reserved for module-level variables *)
+    varEnd: LONGINT;     (* cells used by variables, before descriptors *)
+    descType: ARRAY MaxDesc OF OPT.Struct;
+    descAdr: ARRAY MaxDesc OF LONGINT;
+    nDesc: INTEGER;
     nofLabels: INTEGER;  (* label counter *)
     exitLabel: INTEGER;  (* target of EXIT, 0 when no loop is open *)
     curParams, curLocals: INTEGER;
@@ -345,6 +352,7 @@ MODULE OPV16;
        (t^.form = OPT.Pointer) OR (t^.form = OPT.NilTyp))
   END IsScalar;
 
+  PROCEDURE^ DescOf(t: OPT.Struct): INTEGER;
   PROCEDURE^ Expr(n: OPT.Node);
   PROCEDURE^ ExprWide(n: OPT.Node; w: LONGINT);
   PROCEDURE^ Call(n: OPT.Node);
@@ -585,7 +593,7 @@ MODULE OPV16;
 (* ---- statements -------------------------------------------------------- *)
 
   PROCEDURE Stat(n: OPT.Node);
-    VAR endL, nextL, startL, savedExit: INTEGER; w: LONGINT;
+    VAR endL, nextL, startL, savedExit, k: INTEGER; w: LONGINT;
         ifNode: OPT.Node;
   BEGIN
     WHILE (n # NIL) & OPM.noerr DO
@@ -612,20 +620,33 @@ MODULE OPV16;
                (n^.left^.typ^.BaseTyp^.comp IN {OPT.Array, OPT.DynArr}) THEN
               Unsupported("NEW for this type", n)
             ELSE
-              (* allocation is a runtime call, not an inlined bump: the seam is
-                 what lets M1 replace the allocator without touching codegen.
-                 Heap_Alloc(size) returns the cell it reserved in R0. *)
-              LoadConst(R0, n^.left^.typ^.BaseTyp^.size);
-              Push(R0);
-              Line0("LDI Heap_Alloc");
-              Line2("MOV", R4, R0);
-              Line0("LINK");
-              Line1("JMP", R4);
-              Line0("NOP");
-              Push(R0);
-              Addr(n^.left, R2);
-              Pop(R0);
-              Line3("ST", R0, R2, 0)
+              k := DescOf(n^.left^.typ^.BaseTyp);
+              IF k < 0 THEN
+                Unsupported("NEW on a type without a descriptor", n)
+              ELSE
+                (* size + 1: the first cell is the object header, which holds
+                   the descriptor's address. The pointer refers to the object
+                   itself, so field offsets are unchanged. *)
+                LoadConst(R0, n^.left^.typ^.BaseTyp^.size + 1);
+                Push(R0);
+                Line0("LDI Heap_Alloc");
+                Line2("MOV", R4, R0);
+                Line0("LINK");
+                Line1("JMP", R4);
+                Line0("NOP");
+                Push(R0);                       (* header address *)
+                OPM.WriteString("LWI ");
+                WriteName(OPT.SelfName); OPM.WriteString("_D+");
+                OPM.WriteInt(descAdr[k]); OPM.WriteLn;
+                Line2("MOV", R3, R0);           (* descriptor address *)
+                Pop(R0);                        (* R0 = header *)
+                Line3("ST", R3, R0, 0);         (* header = descriptor *)
+                Line2Imm("ADD", R0, 1);         (* R0 = object *)
+                Push(R0);
+                Addr(n^.left, R2);
+                Pop(R0);
+                Line3("ST", R0, R2, 0)
+              END
             END
           ELSE
             Unsupported("assignment form", n)
@@ -696,6 +717,54 @@ MODULE OPV16;
   END Stat;
 
 (* ---- module and procedure bodies --------------------------------------- *)
+
+  (* One descriptor cell per allocated record type, for now just the object
+     size: the hook a collector needs, and the place a pointer bitmap goes. *)
+  PROCEDURE RegisterType(t: OPT.Struct);
+    VAR k: INTEGER; known: BOOLEAN;
+  BEGIN
+    known := FALSE;
+    k := 0;
+    WHILE (k < nDesc) & ~known DO
+      IF descType[k] = t THEN known := TRUE ELSE INC(k) END
+    END;
+    IF ~known THEN
+      IF nDesc >= MaxDesc THEN
+        OPM.LogWStr("OPV16: more than 16 allocated record types"); OPM.LogWLn;
+        OPM.noerr := FALSE
+      ELSE
+        descType[nDesc] := t;
+        INC(nDesc)
+      END
+    END
+  END RegisterType;
+
+  PROCEDURE DescOf(t: OPT.Struct): INTEGER;
+    VAR k: INTEGER;
+  BEGIN
+    k := 0;
+    WHILE (k < nDesc) & (descType[k] # t) DO INC(k) END;
+    IF k = nDesc THEN RETURN -1 END;
+    RETURN k
+  END DescOf;
+
+  PROCEDURE ScanTypes(o: OPT.Object);
+  BEGIN
+    IF o # NIL THEN
+      ScanTypes(o^.left);
+      IF (o^.mode IN {OPT.Var, OPT.VarPar}) & (o^.typ # NIL) &
+         (o^.typ^.form = OPT.Pointer) & (o^.typ^.BaseTyp # NIL) &
+         (o^.typ^.BaseTyp^.comp = OPT.Record) THEN
+        RegisterType(o^.typ^.BaseTyp)
+      END;
+      (* a procedure's own scope; module-level objects point back at the module
+         scope, so only follow procedure scopes *)
+      IF (o^.mode IN {OPT.LProc, OPT.XProc}) & (o^.scope # NIL) THEN
+        ScanTypes(o^.scope^.right)
+      END;
+      ScanTypes(o^.right)
+    END
+  END ScanTypes;
 
   PROCEDURE WalkModule(o: OPT.Object);
   BEGIN
@@ -794,10 +863,18 @@ MODULE OPV16;
      obj^.adr is 0. A word-addressed target places them itself: in-order over
      the declaration tree, one cell per variable, from DS offset 0. *)
   PROCEDURE AdrAndSize*(topScope: OPT.Object);
+    VAR k: INTEGER;
   BEGIN
     ASSERT(OPT.inttyp # NIL);
     dataEnd := 0;
-    WalkModule(topScope^.right)
+    WalkModule(topScope^.right);
+    varEnd := dataEnd;
+    nDesc := 0;
+    ScanTypes(topScope^.right);
+    FOR k := 0 TO nDesc - 1 DO
+      descAdr[k] := dataEnd;
+      INC(dataEnd)
+    END
   END AdrAndSize;
 
   PROCEDURE Module*(prog: OPT.Node);
@@ -830,7 +907,12 @@ MODULE OPV16;
     IF dataEnd > 0 THEN
       Line0("; ood16 data begin");
       i := 0;
-      WHILE i < dataEnd DO Line0(".word 0"); INC(i) END;
+      WHILE i < varEnd DO Line0(".word 0"); INC(i) END;
+      i := 0;
+      WHILE i < nDesc DO
+        OPM.WriteString(".word "); OPM.WriteInt(descType[i]^.size); OPM.WriteLn;
+        INC(i)
+      END;
       Line0("; ood16 data end")
     END
   END Module;
