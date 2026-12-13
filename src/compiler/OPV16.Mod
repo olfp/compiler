@@ -424,7 +424,7 @@ MODULE OPV16;
      operator evaluates the left operand, pushes it, evaluates the right one,
      and pops the left into R2:R3, so the result can stay in R0:R1. *)
   PROCEDURE Expr(n: OPT.Node);
-    VAR l, r: OPT.Node; w: LONGINT;
+    VAR l, r: OPT.Node; w: LONGINT; n2: LONGINT;
   BEGIN
     ASSERT(n # NIL);
     w := n^.typ^.size;
@@ -468,16 +468,23 @@ MODULE OPV16;
         END
     | OPT.Ndop:
         l := n^.left; r := n^.right;
-        IF n^.subcl = OPT.lsh THEN
-          (* SYSTEM.LSH(x, n) is a two-operand node, but SL takes a 4-bit
-             constant count, so the count is never evaluated as an expression *)
-          IF (r # NIL) & (r^.class = OPT.Nconst) &
-             (OPM.Longint(r^.conval^.intval) >= 0) &
-             (OPM.Longint(r^.conval^.intval) <= 15) THEN
-            Expr(l);
-            Line2Imm("SL", R0, OPM.Longint(r^.conval^.intval))
+        IF (n^.subcl = OPT.lsh) OR (n^.subcl = OPT.ash) THEN
+          (* LSH/ASH are two-operand nodes whose count is a constant: the ISA's
+             shifts take a 4-bit immediate. ASH also covers the frontend's
+             rewrites of `* 2` and `DIV 2`, so a negative count is SRA. *)
+          IF (r # NIL) & (r^.class = OPT.Nconst) THEN
+            n2 := OPM.Longint(r^.conval^.intval);
+            IF n2 < 0 THEN
+              IF n2 >= -15 THEN
+                Expr(l); Line2Imm("SRA", R0, -n2)
+              ELSE Unsupported("shift by more than 15", n) END
+            ELSE
+              IF n2 <= 15 THEN
+                Expr(l); Line2Imm("SL", R0, n2)
+              ELSE Unsupported("shift by more than 15", n) END
+            END
           ELSE
-            Unsupported("LSH with a variable count", n)
+            Unsupported("shift with a variable count", n)
           END
         ELSE
         w := l^.typ^.size;
@@ -643,6 +650,15 @@ MODULE OPV16;
             IF w = 2 THEN Pop2To(R0, R1) ELSE Pop(R0) END;
             Line3("ST", R0, R2, 0);
             IF w = 2 THEN Line3("ST", R1, R2, 1) END
+          ELSIF (n^.subcl = OPT.incfn) OR (n^.subcl = OPT.decfn) THEN
+            IF n^.right # NIL THEN Expr(n^.right) ELSE LoadConst(R0, 1) END;
+            Push(R0);
+            Addr(n^.left, R2);
+            Pop(R0);
+            Line3("LD", R1, R2, 0);
+            IF n^.subcl = OPT.decfn THEN Line2("SUB", R1, R0)
+            ELSE Line2("ADD", R1, R0) END;
+            Line3("ST", R1, R2, 0)
           ELSIF n^.subcl = OPT.getfn THEN
             (* SYSTEM.GET(address, var): var := Mem[address] *)
             Expr(n^.right);
