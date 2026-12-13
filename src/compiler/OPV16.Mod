@@ -52,7 +52,7 @@ MODULE OPV16;
   IMPORT OPT, OPM, OPS;
 
   CONST
-    R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4; R5 = 5;
+    R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4; R5 = 5; HEAP = 11;
     FP = 12; SP = 13; LR = 14;
     (* object^.linkadr, which the C backend uses for its own purposes *)
     DSabs = 1; FPplus = 2; FPminus = 3;
@@ -341,7 +341,8 @@ MODULE OPV16;
   BEGIN
     RETURN (t # NIL) & (t^.comp = OPT.Basic) &
       ((t^.form = OPT.Int) OR (t^.form = OPT.Bool) OR
-       (t^.form = OPT.Char) OR (t^.form = OPT.Byte))
+       (t^.form = OPT.Char) OR (t^.form = OPT.Byte) OR
+       (t^.form = OPT.Pointer) OR (t^.form = OPT.NilTyp))
   END IsScalar;
 
   PROCEDURE^ Expr(n: OPT.Node);
@@ -370,6 +371,11 @@ MODULE OPV16;
           ASSERT(o^.linkadr # DSabs);   (* a VAR param is never a global *)
           Line3("LD", r, r, 0)
         END
+    | OPT.Nderef:
+        (* p^ : the value of p IS the address, so this designator's address is
+           the pointer's value, not the pointer variable's own address *)
+        Expr(n^.left);
+        IF r # R0 THEN Line2("MOV", r, R0) END
     | OPT.Nfield:
         (* field offsets are cell counts and can exceed imm4, so they go
            through R3 rather than an immediate ADD *)
@@ -408,7 +414,7 @@ MODULE OPV16;
         IF w = 2 THEN LoadPair(OPM.Longint(n^.conval^.intval))
         ELSE LoadConst(R0, OPM.Longint(n^.conval^.intval))
         END
-    | OPT.Nvar, OPT.Nvarpar, OPT.Nfield, OPT.Nindex:
+    | OPT.Nvar, OPT.Nvarpar, OPT.Nfield, OPT.Nindex, OPT.Nderef:
         IF ~IsScalar(n^.typ) THEN Unsupported("aggregate value", n); RETURN END;
         Addr(n, R2);
         Line3("LD", R0, R2, 0);
@@ -594,6 +600,21 @@ MODULE OPV16;
             IF w = 2 THEN Pop2To(R0, R1) ELSE Pop(R0) END;
             Line3("ST", R0, R2, 0);
             IF w = 2 THEN Line3("ST", R1, R2, 1) END
+          ELSIF n^.subcl = OPT.newfn THEN
+            IF (n^.left^.typ^.BaseTyp = NIL) OR
+               (n^.left^.typ^.BaseTyp^.comp IN {OPT.Array, OPT.DynArr}) THEN
+              Unsupported("NEW for this type", n)
+            ELSE
+              (* bump allocator: R11 is the first free cell in DS and starts at
+                 dataEnd, so the heap begins where the statics stop *)
+              LoadConst(R3, n^.left^.typ^.BaseTyp^.size);
+              Line2("MOV", R0, HEAP);
+              Line2("ADD", HEAP, R3);
+              Push(R0);
+              Addr(n^.left, R2);
+              Pop(R0);
+              Line3("ST", R0, R2, 0)
+            END
           ELSE
             Unsupported("assignment form", n)
           END
@@ -772,6 +793,7 @@ MODULE OPV16;
     Line0("; ood16 OPV16 - generated, do not edit");
     Line0(".org 0");
     moduleEnd := NewLabel();
+    LoadConst(HEAP, dataEnd);   (* heap starts at the first free data cell *)
     Stat(prog);
     Label(moduleEnd);
     Line0("HLT");
