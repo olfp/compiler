@@ -102,7 +102,7 @@ MODULE OPM;  (* RC 6.3.89 / 28.6.89, J.Templ 10.7.89 / 22.7.96  *)
     sourceLines: LineStarts;
     sourceLineCount: LONGINT;
 
-    GlobalModel,       Model*:       ARRAY 10 OF CHAR;  (* 2: S8/I16/L32, C: S16/I32/L64, V:S8/I32/L64 *)
+    GlobalModel,       Model*:       ARRAY 10 OF CHAR;  (* 2: S8/I16/L32, C: S16/I32/L64, V:S8/I32/L64, D: Deep16 cells *)
     GlobalAddressSize, AddressSize*: INTEGER;
     GlobalAlignment,   Alignment*:   INTEGER;
     GlobalOptions*,    Options*:     SET;
@@ -302,7 +302,7 @@ MODULE OPM;  (* RC 6.3.89 / 28.6.89, J.Templ 10.7.89 / 22.7.96  *)
       (* Elementary type size model *)
       | "O": IF i+1 >= Strings.Length(s) THEN LogWStr("-O option requires following size model character."); LogWLn ELSE
                Model[0] := s[i+1]; Model[1] := 0X;
-               IF (Model[0] # '2') & (Model[0] # 'C') & (Model[0] # 'V') THEN
+               IF (Model[0] # '2') & (Model[0] # 'C') & (Model[0] # 'V') & (Model[0] # 'D') THEN
                  LogWStr("Unrecognised size model character following -O."); LogWLn
                END;
                INC(i)
@@ -467,12 +467,27 @@ MODULE OPM;  (* RC 6.3.89 / 28.6.89, J.Templ 10.7.89 / 22.7.96  *)
     END;
     SharedImportCount := 0;
 
-    MaxIndex := SignedMaximum(AddressSize);
     CASE Model[0] OF
     |'2':  ShortintSize := 1;  IntegerSize := 2;  LongintSize := 4;  SetSize := 4;
     |'C':  ShortintSize := 2;  IntegerSize := 4;  LongintSize := 8;  SetSize := 4;
     |'V':  ShortintSize := 1;  IntegerSize := 4;  LongintSize := 8;  SetSize := 8;
+    |'D':  (* Deep16 (OOD16VOC.md 5): word-addressed, so every size is a cell
+              count and ADDRESS is a 16-bit word offset. SHORTINT, INTEGER and
+              ADDRESS are one cell; LONGINT and SET are two. No byte exists,
+              so nothing may be sized in bytes here. *)
+           ShortintSize := 1;  IntegerSize := 1;  LongintSize := 2;  SetSize := 2;
+           AddressSize := 1;   Alignment := 1;
     ELSE   ShortintSize := 1;  IntegerSize := 2;  LongintSize := 4;  SetSize := 4;
+    END;
+
+    (* The addressable range follows from the width of an address, not from how
+       many units a pointer occupies. For model D those differ: ADDRESS is one
+       cell but 16 bits wide, so SignedMaximum(AddressSize) would yield 127 and
+       reject every array, string and CASE label above that with err 63. *)
+    IF Model[0] = 'D' THEN
+      MaxIndex := SignedMaximum(2)
+    ELSE
+      MaxIndex := SignedMaximum(AddressSize)
     END;
 
     (*IF verbose IN Options THEN VerboseListSizes END;*)
