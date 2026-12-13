@@ -10,6 +10,8 @@ MODULE OPV16;
      module body, INTEGER variables, assignment;
      + - * and unary -; comparisons and NOT;
      IF / ELSIF / ELSE, WHILE, REPEAT, LOOP / EXIT;
+     procedures and functions with INTEGER value parameters, recursion;
+     RETURN with and without a value;
      integer and BOOLEAN constants.
    Everything else reports "OPV16: unsupported" and fails the compile, so a
    construct cannot half-emit.
@@ -18,6 +20,20 @@ MODULE OPV16;
    stack (R13). A binary operation evaluates the left operand into R0, pushes
    it, evaluates the right operand into R0, pops the left into R1 and applies
    the two-operand ALU form.
+
+   Frame layout (FP = R12, SP = R13, both full-descending):
+
+       FP + 2 + (n-k)   parameter k of n      (pushed by the caller, left first)
+       FP + 1           saved LR
+       FP               saved FP
+       FP - 1 .. -m     locals
+       ...              caller's frame
+       SP ->            next free cell
+
+   The caller pushes the actual parameters in order, so the last one is on top;
+   the callee saves LR and FP above them, which is why parameter k sits at
+   FP + 2 + (n-k). LR is saved in the frame because a procedure may call
+   again (recursion) before it returns.
 
    ISA rules that shape every emission here (doc/Deep16-Arch.md):
      - LDI writes R0 only, and one LDI cannot reach 0x4000-0xBFFF, so LoadConst
@@ -28,18 +44,26 @@ MODULE OPV16;
      - ADD/SUB/CMP take a literal immediate, but OR/XOR/TBC/TBS take a *bit
        index*; NOT uses "XOR R0, 0" for that reason;
      - LD/ST take a 5-bit signed offset, so they are used with offset 0 and a
-       register that already holds the address.
+       register that already holds the address;
+     - imm4 caps an address adjustment at 15, so frames and parameter counts
+       are limited to 15 and refused beyond.
 *)
 
   IMPORT OPT, OPM, OPS;
 
   CONST
-    R0 = 0; R1 = 1; R2 = 2; R3 = 3; SP = 13;
+    R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4;
+    FP = 12; SP = 13; LR = 14;
+    (* object^.linkadr, which the C backend uses for its own purposes *)
+    DSabs = 1; FPplus = 2; FPminus = 3;
 
   VAR
     dataEnd: LONGINT;    (* cells reserved for module-level variables *)
     nofLabels: INTEGER;  (* label counter *)
     exitLabel: INTEGER;  (* target of EXIT, 0 when no loop is open *)
+    curParams, curLocals: INTEGER;
+    inProc: BOOLEAN;
+    moduleEnd: INTEGER;
 
 (* ---- output ------------------------------------------------------------ *)
 
@@ -72,6 +96,17 @@ MODULE OPV16;
   PROCEDURE LineImm(op: ARRAY OF CHAR; v: LONGINT);
   BEGIN OPM.WriteString(op); OPM.Write(" "); OPM.WriteInt(v); OPM.WriteLn
   END LineImm;
+
+  PROCEDURE WriteName(s: ARRAY OF CHAR);
+    VAR i: INTEGER; ch: CHAR;
+  BEGIN
+    i := 0;
+    WHILE (i < LEN(s)) & (s[i] # 0X) DO ch := s[i]; OPM.Write(ch); INC(i) END
+  END WriteName;
+
+  PROCEDURE LineSym(op: ARRAY OF CHAR; s: ARRAY OF CHAR);
+  BEGIN OPM.WriteString(op); OPM.Write(" "); WriteName(s); OPM.WriteLn
+  END LineSym;
 
   PROCEDURE Unsupported(what: ARRAY OF CHAR; n: OPT.Node);
   BEGIN
@@ -184,7 +219,36 @@ MODULE OPV16;
   BEGIN Line3("LD", r, SP, 0); Line2Imm("ADD", SP, 1)
   END Pop;
 
-(* ---- expressions ------------------------------------------------------- *)
+(* ---- lvalues and expressions ------------------------------------------- *)
+
+  PROCEDURE^ Expr(n: OPT.Node);
+  PROCEDURE^ Call(n: OPT.Node);
+
+  (* Address of an lvalue into r. A DS-absolute object loads its offset; a
+     parameter or local is FP-relative; a VAR parameter is one more indirection,
+     because the caller pushed the address, not the value. *)
+  PROCEDURE Addr(n: OPT.Node; r: INTEGER);
+    VAR o: OPT.Object;
+  BEGIN
+    (* Nvarpar is a separate node class: reading a VAR parameter is not an
+       Nvar, even though it designates the same object *)
+    IF (n^.class = OPT.Nvar) OR (n^.class = OPT.Nvarpar) THEN
+      o := n^.obj;
+      IF o^.linkadr = FPplus THEN
+        Line2("MOV", r, FP); Line2Imm("ADD", r, o^.adr)
+      ELSIF o^.linkadr = FPminus THEN
+        Line2("MOV", r, FP); Line2Imm("SUB", r, -o^.adr)
+      ELSE
+        LoadConst(r, o^.adr)
+      END;
+      IF o^.mode = OPT.VarPar THEN
+        ASSERT(o^.linkadr # DSabs);   (* a VAR param is never a global *)
+        Line3("LD", r, r, 0)
+      END
+    ELSE
+      Unsupported("lvalue", n)
+    END
+  END Addr;
 
   PROCEDURE Expr(n: OPT.Node);
     VAR l, r: OPT.Node;
@@ -193,8 +257,8 @@ MODULE OPV16;
     CASE n^.class OF
     | OPT.Nconst:
         LoadConst(R0, OPM.Longint(n^.conval^.intval))
-    | OPT.Nvar:
-        LoadConst(R2, n^.obj^.adr);
+    | OPT.Nvar, OPT.Nvarpar:
+        Addr(n, R2);
         Line3("LD", R0, R2, 0)
     | OPT.Nmop:
         l := n^.left;
@@ -219,25 +283,90 @@ MODULE OPV16;
         | OPS.geq:   Less(R1, R0); Line2Imm("XOR", R0, 0)
         ELSE Unsupported("binary operator", n)
         END
+    | OPT.Ncall:
+        Call(n)
     ELSE Unsupported("expression", n)
     END
   END Expr;
 
-(* ---- lvalues ----------------------------------------------------------- *)
+(* ---- calls ------------------------------------------------------------- *)
 
-  PROCEDURE Addr(n: OPT.Node; r: INTEGER);
+  PROCEDURE ParamCount(p: OPT.Object): INTEGER;
+    VAR n: INTEGER;
   BEGIN
-    IF n^.class = OPT.Nvar THEN
-      LoadConst(r, n^.obj^.adr)
-    ELSE
-      Unsupported("lvalue", n)
-    END
-  END Addr;
+    n := 0;
+    WHILE p # NIL DO INC(n); p := p^.link END;
+    RETURN n
+  END ParamCount;
+
+  PROCEDURE Call(n: OPT.Node);
+    VAR proc, f: OPT.Object; a: OPT.Node; nargs: INTEGER;
+  BEGIN
+    (* the designator of a direct call is an Nproc node (OPV calls design() on
+       it), not an Nvar, so look at the object, not the class *)
+    IF (n^.left = NIL) OR (n^.left^.obj = NIL) OR
+       ~(n^.left^.obj^.mode IN {OPT.LProc, OPT.XProc}) THEN
+      Unsupported("call form", n); RETURN
+    END;
+    proc := n^.left^.obj;
+    nargs := ParamCount(proc^.link);
+    (* parameter k sits at FP + 2 + (n-k), and imm4 caps that at 15: n <= 14 *)
+    IF nargs > 14 THEN Unsupported("more than 14 parameters", n); RETURN END;
+
+    (* actuals left to right; a VAR parameter is passed by address *)
+    a := n^.right; f := proc^.link;
+    WHILE a # NIL DO
+      IF (f # NIL) & (f^.mode = OPT.VarPar) THEN
+        Addr(a, R2);
+        Line2("MOV", R0, R2);
+        Push(R0)
+      ELSE
+        Expr(a);
+        Push(R0)
+      END;
+      a := a^.link;
+      IF f # NIL THEN f := f^.link END
+    END;
+
+    (* the target address is a symbol, so LDI resolves it; the assembler
+       refuses a procedure above 0x3FFF, which is the right failure for a
+       module that outgrew one code window *)
+    LineSym("LDI", proc^.name);
+    Line2("MOV", R4, R0);
+    Line0("LINK");
+    Line1("JMP", R4);
+    Line0("NOP")
+    (* the callee's epilogue drops its own parameters; see Epilogue *)
+  END Call;
+
+(* ---- frames ------------------------------------------------------------ *)
+
+  PROCEDURE Prologue(locals: INTEGER);
+  BEGIN
+    Line2Imm("SUB", SP, 1);
+    Line3("ST", LR, SP, 0);
+    Line2Imm("SUB", SP, 1);
+    Line3("ST", FP, SP, 0);
+    Line2("MOV", FP, SP);
+    IF locals > 0 THEN Line2Imm("SUB", SP, locals) END
+  END Prologue;
+
+  PROCEDURE Epilogue;
+  BEGIN
+    Line2("MOV", SP, FP);
+    Line3("LD", FP, SP, 0);
+    Line2Imm("ADD", SP, 1);
+    Line3("LD", LR, SP, 0);
+    Line2Imm("ADD", SP, 1);
+    IF curParams > 0 THEN Line2Imm("ADD", SP, curParams) END;
+    Line1("JMP", LR);
+    Line0("NOP")
+  END Epilogue;
 
 (* ---- statements -------------------------------------------------------- *)
 
   PROCEDURE Stat(n: OPT.Node);
-    VAR l, endL, nextL, startL, savedExit: INTEGER;
+    VAR endL, nextL, startL, savedExit: INTEGER;
         ifNode: OPT.Node;
   BEGIN
     WHILE (n # NIL) & OPM.noerr DO
@@ -246,7 +375,7 @@ MODULE OPV16;
           IF n^.obj = NIL THEN (* module entry *)
             Stat(n^.right)
           ELSE
-            Unsupported("procedure declaration", n)
+            Unsupported("nested procedure declaration", n)
           END
       | OPT.Ninittd:
       | OPT.Nassign:
@@ -313,11 +442,95 @@ MODULE OPV16;
           ELSE
             Jump(exitLabel)
           END
+      | OPT.Ncall:
+          Call(n)
+      | OPT.Nreturn:
+          IF n^.left # NIL THEN Expr(n^.left) END;
+          IF inProc THEN Epilogue ELSE Jump(moduleEnd) END
       ELSE Unsupported("statement", n)
       END;
       n := n^.link
     END
   END Stat;
+
+(* ---- module and procedure bodies --------------------------------------- *)
+
+  PROCEDURE WalkModule(o: OPT.Object);
+  BEGIN
+    IF o # NIL THEN
+      WalkModule(o^.left);
+      IF o^.mode = OPT.Var THEN
+        OPT.TypSize(o^.typ);
+        o^.adr := dataEnd;
+        o^.linkadr := DSabs;
+        INC(dataEnd, o^.typ^.size)
+      END;
+      WalkModule(o^.right)
+    END
+  END WalkModule;
+
+  PROCEDURE WalkLocals(o: OPT.Object);
+  BEGIN
+    IF o # NIL THEN
+      WalkLocals(o^.left);
+      (* parameters live in the same scope tree and were already given an
+         FP+ slot by AssignFrame; only the rest are locals *)
+      IF (o^.mode = OPT.Var) & (o^.linkadr # FPplus) THEN
+        INC(curLocals);
+        o^.adr := -curLocals;
+        o^.linkadr := FPminus
+      END;
+      WalkLocals(o^.right)
+    END
+  END WalkLocals;
+
+  (* Parameter k of n sits at FP + 2 + (n-k): the caller pushed the actuals in
+     order, then the callee saved LR and FP above them. *)
+  PROCEDURE AssignFrame(proc: OPT.Object);
+    VAR p: OPT.Object; n, k: INTEGER;
+  BEGIN
+    n := ParamCount(proc^.link);
+    curParams := n;
+    p := proc^.link; k := 1;
+    WHILE p # NIL DO
+      p^.adr := 2 + n - k;
+      p^.linkadr := FPplus;
+      INC(k);
+      p := p^.link
+    END;
+    curLocals := 0;
+    WalkLocals(proc^.scope^.right)
+  END AssignFrame;
+
+  PROCEDURE EmitProc(n: OPT.Node);
+    VAR savedParams, savedLocals: INTEGER; savedInProc: BOOLEAN;
+  BEGIN
+    savedParams := curParams; savedLocals := curLocals; savedInProc := inProc;
+    AssignFrame(n^.obj);
+    IF curParams > 14 THEN Unsupported("more than 14 parameters", n) END;
+    IF curLocals > 15 THEN Unsupported("more than 15 locals", n) END;
+    inProc := TRUE;
+    OPM.WriteString("; procedure "); WriteName(n^.obj^.name); OPM.WriteLn;
+    WriteName(n^.obj^.name); OPM.WriteString(":"); OPM.WriteLn;
+    Prologue(curLocals);
+    Stat(n^.right);
+    Epilogue;
+    inProc := savedInProc; curParams := savedParams; curLocals := savedLocals
+  END EmitProc;
+
+  PROCEDURE EmitDecls(n: OPT.Node);
+  BEGIN
+    WHILE n # NIL DO
+      IF n^.class = OPT.Nenter THEN
+        IF n^.left # NIL THEN
+          Unsupported("nested procedure declaration", n)
+        ELSE
+          EmitProc(n)
+        END
+      END;
+      n := n^.link
+    END
+  END EmitDecls;
 
 (* ---- entry points the compiler calls ----------------------------------- *)
 
@@ -326,6 +539,8 @@ MODULE OPV16;
     dataEnd := 0;
     nofLabels := 0;
     exitLabel := 0;
+    curParams := 0; curLocals := 0;
+    inProc := FALSE;
     (* OPM.Write targets R[currFile]; OPC.Init used to be what selected the body
        file, and it is not called for model D. Without this line the assembly
        goes to the header stream and the .asm stays empty. *)
@@ -335,32 +550,22 @@ MODULE OPV16;
   (* voc's C backend lets the C compiler place module-level variables, so their
      obj^.adr is 0. A word-addressed target places them itself: in-order over
      the declaration tree, one cell per variable, from DS offset 0. *)
-  PROCEDURE Walk(o: OPT.Object);
-  BEGIN
-    IF o # NIL THEN
-      Walk(o^.left);
-      IF o^.mode = OPT.Var THEN
-        OPT.TypSize(o^.typ);
-        o^.adr := dataEnd;
-        INC(dataEnd, o^.typ^.size)
-      END;
-      Walk(o^.right)
-    END
-  END Walk;
-
   PROCEDURE AdrAndSize*(topScope: OPT.Object);
   BEGIN
     ASSERT(OPT.inttyp # NIL);
     dataEnd := 0;
-    Walk(topScope^.right)
+    WalkModule(topScope^.right)
   END AdrAndSize;
 
   PROCEDURE Module*(prog: OPT.Node);
   BEGIN
     Line0("; ood16 OPV16 - generated, do not edit");
     Line0(".org 0");
+    moduleEnd := NewLabel();
     Stat(prog);
-    Line0("HLT")
+    Label(moduleEnd);
+    Line0("HLT");
+    EmitDecls(prog^.left)
   END Module;
 
 END OPV16.
