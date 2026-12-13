@@ -167,13 +167,29 @@ MODULE OPV16;
     Line0("NOP")
   END Branch;
 
-  (* There is no unconditional relative branch: all eight type3 codes are
-     conditional, and CMP R0,R0 always sets Z. *)
-  PROCEDURE Jump(l: INTEGER);
+  (* Two kinds of unconditional jump, and the difference matters:
+
+     LongJump reaches 16 bits through R4, but LDI writes R0 to build the
+     target - so it may only be used where nothing is live in R0. Statement
+     transfers (IF, loops, EXIT) qualify.
+
+     ShortJump preserves R0 with CMP R0,R0 + JZ, which reaches 9 bits. Every
+     expression helper uses it, because a boolean result or a sum is sitting in
+     R0 when the jump is emitted. *)
+  PROCEDURE LongJump(l: INTEGER);
+  BEGIN
+    OPM.WriteString("LDI ");
+    WriteName(OPT.SelfName); OPM.Write("L"); OPM.WriteInt(l); OPM.WriteLn;
+    Line2("MOV", R4, R0);
+    Line1("JMP", R4);
+    Line0("NOP")
+  END LongJump;
+
+  PROCEDURE ShortJump(l: INTEGER);
   BEGIN
     Line2("CMP", R0, R0);
     Branch("JZ", l)
-  END Jump;
+  END ShortJump;
 
   (* R0 := 1 when `cond` holds, else 0. The flags must come from the CMP that
      immediately precedes this call - LDI and MOV both set flags, so nothing
@@ -184,7 +200,7 @@ MODULE OPV16;
     t := NewLabel(); d := NewLabel();
     Branch(cond, t);
     LineImm("LDI", 0);
-    Jump(d);
+    ShortJump(d);
     Label(t);
     LineImm("LDI", 1);
     Label(d)
@@ -202,13 +218,13 @@ MODULE OPV16;
     Branch("JN", diff);
     Line2("SUB", a, b);
     Branch("JN", t);
-    Jump(f);
+    ShortJump(f);
     Label(diff);
     Line2Imm("CMP", a, 0);
     Branch("JN", t);
     Label(f);
     LineImm("LDI", 0);
-    Jump(e);
+    ShortJump(e);
     Label(t);
     LineImm("LDI", 1);
     Label(e)
@@ -275,7 +291,7 @@ MODULE OPV16;
     c := NewLabel(); n := NewLabel();
     Line2("ADD", R0, R2);
     Branch("JC", c);
-    Jump(n);
+    ShortJump(n);
     Label(c); Line2Imm("ADD", R1, 1);
     Label(n); Line2("ADD", R1, R3)
   END AddPair;
@@ -286,7 +302,7 @@ MODULE OPV16;
     b := NewLabel(); n := NewLabel();
     Line2("SUB", R2, R0);
     Branch("JC", b);
-    Jump(n);
+    ShortJump(n);
     Label(b); Line2Imm("SUB", R3, 1);
     Label(n); Line2("SUB", R3, R1);
     Line2("MOV", R0, R2);
@@ -316,7 +332,7 @@ MODULE OPV16;
     Line2("CMP", aHi, bHi);
     Branch("JZ", eq);
     Less(aHi, bHi);
-    Jump(done);
+    ShortJump(done);
     Label(eq);
     Line2("CMP", aLo, bLo);
     BoolOf("JC");
@@ -332,7 +348,7 @@ MODULE OPV16;
     Line2("CMP", aLo, bLo);
     Branch("JNZ", ne);
     LineImm("LDI", 1);
-    Jump(done);
+    ShortJump(done);
     Label(ne);
     LineImm("LDI", 0);
     Label(done)
@@ -648,7 +664,7 @@ MODULE OPV16;
 (* ---- statements -------------------------------------------------------- *)
 
   PROCEDURE Stat(n: OPT.Node);
-    VAR endL, nextL, startL, savedExit, k: INTEGER; w: LONGINT;
+    VAR endL, thenL, falseL, bodyL, doneL, startL, savedExit, k: INTEGER; w: LONGINT;
         ifNode: OPT.Node;
   BEGIN
     WHILE (n # NIL) & OPM.noerr DO
@@ -737,37 +753,43 @@ MODULE OPV16;
             ifNode := n^.left;
             endL := NewLabel();
             WHILE ifNode # NIL DO
-              nextL := NewLabel();
+              thenL := NewLabel(); falseL := NewLabel();
               Expr(ifNode^.left);
               Line2Imm("CMP", R0, 0);
-              Branch("JZ", nextL);
+              Branch("JNZ", thenL);   (* short hop over the long transfer *)
+              LongJump(falseL);
+              Label(thenL);
               Stat(ifNode^.right);
-              Jump(endL);
-              Label(nextL);
+              LongJump(endL);
+              Label(falseL);
               ifNode := ifNode^.link
             END;
             IF n^.right # NIL THEN Stat(n^.right) END;
             Label(endL)
           END
       | OPT.Nwhile:
-          startL := NewLabel(); endL := NewLabel();
+          startL := NewLabel(); bodyL := NewLabel(); endL := NewLabel();
           savedExit := exitLabel; exitLabel := endL;
           Label(startL);
           Expr(n^.left);
           Line2Imm("CMP", R0, 0);
-          Branch("JZ", endL);
+          Branch("JNZ", bodyL);
+          LongJump(endL);
+          Label(bodyL);
           Stat(n^.right);
-          Jump(startL);
+          LongJump(startL);
           Label(endL);
           exitLabel := savedExit
       | OPT.Nrepeat:
-          startL := NewLabel(); endL := NewLabel();
+          startL := NewLabel(); doneL := NewLabel(); endL := NewLabel();
           savedExit := exitLabel; exitLabel := endL;
           Label(startL);
           Stat(n^.left);
           Expr(n^.right);
           Line2Imm("CMP", R0, 0);
-          Branch("JZ", startL);
+          Branch("JNZ", doneL);      (* UNTIL: leave when it holds *)
+          LongJump(startL);
+          Label(doneL);
           Label(endL);
           exitLabel := savedExit
       | OPT.Nloop:
@@ -775,20 +797,20 @@ MODULE OPV16;
           savedExit := exitLabel; exitLabel := endL;
           Label(startL);
           Stat(n^.left);
-          Jump(startL);
+          LongJump(startL);
           Label(endL);
           exitLabel := savedExit
       | OPT.Nexit:
           IF exitLabel = 0 THEN
             Unsupported("EXIT outside a loop", n)
           ELSE
-            Jump(exitLabel)
+            LongJump(exitLabel)
           END
       | OPT.Ncall:
           Call(n)
       | OPT.Nreturn:
           IF n^.left # NIL THEN Expr(n^.left) END;
-          IF inProc THEN Epilogue ELSE Jump(moduleEnd) END
+          IF inProc THEN Epilogue ELSE LongJump(moduleEnd) END
       ELSE Unsupported("statement", n)
       END;
       n := n^.link
