@@ -605,11 +605,16 @@ MODULE OPV16;
                (n^.left^.typ^.BaseTyp^.comp IN {OPT.Array, OPT.DynArr}) THEN
               Unsupported("NEW for this type", n)
             ELSE
-              (* bump allocator: R11 is the first free cell in DS and starts at
-                 dataEnd, so the heap begins where the statics stop *)
-              LoadConst(R3, n^.left^.typ^.BaseTyp^.size);
-              Line2("MOV", R0, HEAP);
-              Line2("ADD", HEAP, R3);
+              (* allocation is a runtime call, not an inlined bump: the seam is
+                 what lets M1 replace the allocator without touching codegen.
+                 Heap_Alloc(size) returns the cell it reserved in R0. *)
+              LoadConst(R0, n^.left^.typ^.BaseTyp^.size);
+              Push(R0);
+              Line0("LDI Heap_Alloc");
+              Line2("MOV", R4, R0);
+              Line0("LINK");
+              Line1("JMP", R4);
+              Line0("NOP");
               Push(R0);
               Addr(n^.left, R2);
               Pop(R0);
@@ -791,6 +796,7 @@ MODULE OPV16;
   PROCEDURE Module*(prog: OPT.Node);
   BEGIN
     Line0("; ood16 OPV16 - generated, do not edit");
+    OPM.WriteString("; ood16 datacells "); OPM.WriteInt(dataEnd); OPM.WriteLn;
     Line0(".org 0");
     moduleEnd := NewLabel();
     LoadConst(HEAP, dataEnd);   (* heap starts at the first free data cell *)
