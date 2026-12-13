@@ -49,7 +49,7 @@ MODULE OPV16;
        are limited to 15 and refused beyond.
 *)
 
-  IMPORT OPT, OPM, OPS;
+  IMPORT SYSTEM, OPT, OPM, OPS;
 
   CONST
     R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4; R5 = 5; HEAP = 11;
@@ -59,12 +59,16 @@ MODULE OPV16;
 
   CONST
     MaxDesc = 16;
+    MaxBitWords = 16;        (* 256 cells of pointer map per type *)
 
   VAR
     dataEnd: LONGINT;    (* cells reserved for module-level variables *)
     varEnd: LONGINT;     (* cells used by variables, before descriptors *)
     descType: ARRAY MaxDesc OF OPT.Struct;
     descAdr: ARRAY MaxDesc OF LONGINT;
+    descSize: ARRAY MaxDesc OF LONGINT;
+    descWords: ARRAY MaxDesc OF INTEGER;
+    descBits: ARRAY MaxDesc, MaxBitWords OF INTEGER;
     nDesc: INTEGER;
     nofLabels: INTEGER;  (* label counter *)
     exitLabel: INTEGER;  (* target of EXIT, 0 when no loop is open *)
@@ -720,8 +724,51 @@ MODULE OPV16;
 
   (* One descriptor cell per allocated record type, for now just the object
      size: the hook a collector needs, and the place a pointer bitmap goes. *)
+  (* One bit per cell of the object: which cells hold pointers. A collector
+     needs exactly this and nothing else from the type. *)
+  PROCEDURE MarkCell(d: INTEGER; idx: LONGINT);
+  BEGIN
+    IF (idx < 0) OR (idx >= MaxBitWords * 16) THEN
+      OPM.LogWStr("OPV16: object too large for its pointer map"); OPM.LogWLn;
+      OPM.noerr := FALSE
+    ELSE
+      (* Oberon has no bitwise OR; the layout never marks a cell twice, so
+         adding the bit is the same thing *)
+      descBits[d, SHORT(idx DIV 16)] :=
+        descBits[d, SHORT(idx DIV 16)] + SYSTEM.LSH(1, SHORT(idx MOD 16))
+    END
+  END MarkCell;
+
+  PROCEDURE MarkType(t: OPT.Struct; at: LONGINT; d: INTEGER);
+    VAR f: OPT.Object; i, n: LONGINT;
+  BEGIN
+    IF (t # NIL) & (t^.comp = OPT.Record) THEN
+      f := t^.link;
+      WHILE (f # NIL) & (f^.mode = OPT.Fld) DO
+        IF f^.typ^.form = OPT.Pointer THEN
+          MarkCell(d, at + f^.adr)
+        ELSIF f^.typ^.comp = OPT.Record THEN
+          MarkType(f^.typ, at + f^.adr, d)
+        ELSIF f^.typ^.comp = OPT.Array THEN
+          n := f^.typ^.n;
+          IF f^.typ^.BaseTyp^.form = OPT.Pointer THEN
+            i := 0;
+            WHILE i < n DO MarkCell(d, at + f^.adr + i); INC(i) END
+          ELSIF f^.typ^.BaseTyp^.comp = OPT.Record THEN
+            i := 0;
+            WHILE i < n DO
+              MarkType(f^.typ^.BaseTyp, at + f^.adr + i * f^.typ^.BaseTyp^.size, d);
+              INC(i)
+            END
+          END
+        END;
+        f := f^.link
+      END
+    END
+  END MarkType;
+
   PROCEDURE RegisterType(t: OPT.Struct);
-    VAR k: INTEGER; known: BOOLEAN;
+    VAR k, w: INTEGER; known: BOOLEAN;
   BEGIN
     known := FALSE;
     k := 0;
@@ -733,7 +780,19 @@ MODULE OPV16;
         OPM.LogWStr("OPV16: more than 16 allocated record types"); OPM.LogWLn;
         OPM.noerr := FALSE
       ELSE
+        OPT.TypSize(t);
+        (* a fresh map: compiling two modules in one voc run must not OR the
+           second type's bits onto the first's *)
+        FOR w := 0 TO MaxBitWords - 1 DO descBits[nDesc, w] := 0 END;
         descType[nDesc] := t;
+        descSize[nDesc] := t^.size;
+        descWords[nDesc] := SHORT((t^.size + 15) DIV 16);
+        IF descWords[nDesc] > MaxBitWords THEN
+          OPM.LogWStr("OPV16: object too large for its pointer map"); OPM.LogWLn;
+          OPM.noerr := FALSE
+        ELSE
+          MarkType(t, 0, nDesc)
+        END;
         INC(nDesc)
       END
     END
@@ -873,12 +932,12 @@ MODULE OPV16;
     ScanTypes(topScope^.right);
     FOR k := 0 TO nDesc - 1 DO
       descAdr[k] := dataEnd;
-      INC(dataEnd)
+      INC(dataEnd, 1 + descWords[k])
     END
   END AdrAndSize;
 
   PROCEDURE Module*(prog: OPT.Node);
-    VAR i: INTEGER;
+    VAR i, k: INTEGER; v: LONGINT;
   BEGIN
     Line0("; ood16 OPV16 - generated, do not edit");
     OPM.WriteString("; ood16 module "); WriteName(OPT.SelfName); OPM.WriteLn;
@@ -910,7 +969,14 @@ MODULE OPV16;
       WHILE i < varEnd DO Line0(".word 0"); INC(i) END;
       i := 0;
       WHILE i < nDesc DO
-        OPM.WriteString(".word "); OPM.WriteInt(descType[i]^.size); OPM.WriteLn;
+        OPM.WriteString(".word "); OPM.WriteInt(descSize[i]); OPM.WriteLn;
+        k := 0;
+        WHILE k < descWords[i] DO
+          v := descBits[i, k];
+          IF v < 0 THEN v := v + 10000H END;   (* & is Boolean in Oberon *)
+          OPM.WriteString(".word "); OPM.WriteInt(v); OPM.WriteLn;
+          INC(k)
+        END;
         INC(i)
       END;
       Line0("; ood16 data end")
