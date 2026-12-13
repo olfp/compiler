@@ -83,7 +83,6 @@ MODULE OPM;  (* RC 6.3.89 / 28.6.89, J.Templ 10.7.89 / 22.7.96  *)
 
 
     SFext = ".sym"; (* symbol file extension *)
-    BFext = ".c";   (* body file extension *)
     HFext = ".h";   (* header file extension *)
     SFtag = 0F7X;   (* symbol file tag *)
     SFver = 084X;   (* symbol file version. Increment if symbol file format is changed. *)
@@ -102,6 +101,7 @@ MODULE OPM;  (* RC 6.3.89 / 28.6.89, J.Templ 10.7.89 / 22.7.96  *)
     sourceLines: LineStarts;
     sourceLineCount: LONGINT;
 
+    BFext:              ARRAY 8 OF CHAR;  (* body file extension, by model *)
     GlobalModel,       Model*:       ARRAY 10 OF CHAR;  (* 2: S8/I16/L32, C: S16/I32/L64, V:S8/I32/L64, D: Deep16 cells *)
     GlobalAddressSize, AddressSize*: INTEGER;
     GlobalAlignment,   Alignment*:   INTEGER;
@@ -489,6 +489,9 @@ MODULE OPM;  (* RC 6.3.89 / 28.6.89, J.Templ 10.7.89 / 22.7.96  *)
     ELSE
       MaxIndex := SignedMaximum(AddressSize)
     END;
+
+    (* Model D emits Deep16 assembly from OPV16, not C from OPV/OPC. *)
+    IF Model[0] = 'D' THEN BFext := ".asm" ELSE BFext := ".c" END;
 
     (*IF verbose IN Options THEN VerboseListSizes END;*)
 

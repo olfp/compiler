@@ -71,12 +71,14 @@ assemble:
 	cd $(BUILDDIR) && $(COMPILE) -c Files.c   Texts.c         VT100.c
 	cd $(BUILDDIR) && $(COMPILE) -c OPM.c     extTools.c      OPS.c      OPT.c
 	cd $(BUILDDIR) && $(COMPILE) -c OPC.c     OPV.c           OPB.c      OPP.c
+	@if [ -f $(BUILDDIR)/OPV16.c ]; then cd $(BUILDDIR) && $(COMPILE) -c OPV16.c; fi
 
-	cd $(BUILDDIR) && $(COMPILE) -DVOC_MAIN_PROGRAM=1 $(STATICLINK) Compiler.c -o "$(ROOTDIR)/$(OBECOMP)" \
+	@cd $(BUILDDIR) && extra=""; if [ -f OPV16.o ]; then extra=OPV16.o; fi; \
+	$(COMPILE) -DVOC_MAIN_PROGRAM=1 $(STATICLINK) Compiler.c -o "$(ROOTDIR)/$(OBECOMP)" \
 	SYSTEM.o Configuration.o PlatformNative.o Platform.o Heap.o  Out.o \
 	Strings.o Modules.o Files.o Reals.o Texts.o \
 	VT100.o extTools.o \
-	OPM.o OPS.o OPT.o OPC.o OPV.o OPB.o OPP.o
+	OPM.o OPS.o OPT.o OPC.o OPV.o OPB.o OPP.o $$extra
 
 	cp src/runtime/*.[ch] $(BUILDDIR)
 	cp src/runtime/*.Txt  $(BUILDDIR)
@@ -128,6 +130,7 @@ translate:
 	cd $(BUILDDIR); "$(ROOTDIR)/$(OBECOMP)" -SsrF    -A$(ADRSIZE)$(ALIGNMENT) -O$(MODEL) ../../src/compiler/OPT.Mod
 	cd $(BUILDDIR); "$(ROOTDIR)/$(OBECOMP)" -SsrF    -A$(ADRSIZE)$(ALIGNMENT) -O$(MODEL) ../../src/compiler/OPC.Mod
 	cd $(BUILDDIR); "$(ROOTDIR)/$(OBECOMP)" -SsrF    -A$(ADRSIZE)$(ALIGNMENT) -O$(MODEL) ../../src/compiler/OPV.Mod
+	cd $(BUILDDIR); "$(ROOTDIR)/$(OBECOMP)" -SsrF    -A$(ADRSIZE)$(ALIGNMENT) -O$(MODEL) ../../src/compiler/OPV16.Mod
 	cd $(BUILDDIR); "$(ROOTDIR)/$(OBECOMP)" -SsrF    -A$(ADRSIZE)$(ALIGNMENT) -O$(MODEL) ../../src/compiler/OPB.Mod
 	cd $(BUILDDIR); "$(ROOTDIR)/$(OBECOMP)" -SsrF    -A$(ADRSIZE)$(ALIGNMENT) -O$(MODEL) ../../src/compiler/OPP.Mod
 	cd $(BUILDDIR); "$(ROOTDIR)/$(OBECOMP)" -Ssrm    -A$(ADRSIZE)$(ALIGNMENT) -O$(MODEL) ../../src/compiler/Compiler.Mod

@@ -3,7 +3,7 @@ MODULE Compiler;  (* J. Templ 3.2.95 *)
   IMPORT
     SYSTEM, Heap, Platform, Modules, Configuration,
     OPP, OPB, OPT,
-    OPV, OPC, OPM,
+    OPV, OPV16, OPC, OPM,
     extTools, Strings, VT100;
 
   VAR busy: BOOLEAN;
@@ -38,15 +38,16 @@ MODULE Compiler;  (* J. Templ 3.2.95 *)
       OPM.LogWLn; OPM.noerr := FALSE
     END;
     IF OPM.noerr THEN
-      OPV.Init;
+      IF OPM.Model[0] = 'D' THEN OPV16.Init ELSE OPV.Init END;
       OPT.InitRecno;
-      OPV.AdrAndSize(OPT.topScope);
+      IF OPM.Model[0] = 'D' THEN OPV16.AdrAndSize(OPT.topScope)
+      ELSE OPV.AdrAndSize(OPT.topScope) END;
       OPT.Export(ext, new);
       IF OPM.noerr THEN
         OPM.OpenFiles(OPT.SelfName);
         OPM.DeleteObj(OPT.SelfName); (* Make sure old object file isn't left hanging around. *)
-        OPC.Init;
-        OPV.Module(p);
+        IF OPM.Model[0] = 'D' THEN OPV16.Module(p)
+        ELSE OPC.Init; OPV.Module(p) END;
         IF OPM.noerr THEN
           IF (OPM.mainprog IN OPM.Options) & (OPM.modName # "SYSTEM") THEN
             OPM.DeleteSym(OPT.SelfName);
@@ -166,7 +167,7 @@ MODULE Compiler;  (* J. Templ 3.2.95 *)
 
         (* 'assemble' (i.e. c compile) .c to object or executable. *)
         IF OPM.dynamicmain IN OPM.Options THEN extTools.GenerateLauncher(OPM.modName) END;
-        IF ~(OPM.dontasm IN OPM.Options) THEN
+        IF ~(OPM.dontasm IN OPM.Options) & (OPM.Model[0] # 'D') THEN
           IF (OPM.sharedmodule IN OPM.Options) & ~(OPM.dontlink IN OPM.Options) THEN
             extTools.LinkModule(OPM.modName);
             IF OPM.dynamicmain IN OPM.Options THEN
