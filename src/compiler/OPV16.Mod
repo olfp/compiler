@@ -221,6 +221,16 @@ MODULE OPV16;
 
 (* ---- lvalues and expressions ------------------------------------------- *)
 
+  (* only scalars can live in R0; a record, array or string value is not a
+     thing this traversal can materialise, and pretending otherwise would load
+     the first cell of an aggregate *)
+  PROCEDURE IsScalar(t: OPT.Struct): BOOLEAN;
+  BEGIN
+    RETURN (t # NIL) & (t^.comp = OPT.Basic) &
+      ((t^.form = OPT.Int) OR (t^.form = OPT.Bool) OR
+       (t^.form = OPT.Char) OR (t^.form = OPT.Byte))
+  END IsScalar;
+
   PROCEDURE^ Expr(n: OPT.Node);
   PROCEDURE^ Call(n: OPT.Node);
 
@@ -230,21 +240,42 @@ MODULE OPV16;
   PROCEDURE Addr(n: OPT.Node; r: INTEGER);
     VAR o: OPT.Object;
   BEGIN
+    CASE n^.class OF
     (* Nvarpar is a separate node class: reading a VAR parameter is not an
        Nvar, even though it designates the same object *)
-    IF (n^.class = OPT.Nvar) OR (n^.class = OPT.Nvarpar) THEN
-      o := n^.obj;
-      IF o^.linkadr = FPplus THEN
-        Line2("MOV", r, FP); Line2Imm("ADD", r, o^.adr)
-      ELSIF o^.linkadr = FPminus THEN
-        Line2("MOV", r, FP); Line2Imm("SUB", r, -o^.adr)
-      ELSE
-        LoadConst(r, o^.adr)
-      END;
-      IF o^.mode = OPT.VarPar THEN
-        ASSERT(o^.linkadr # DSabs);   (* a VAR param is never a global *)
-        Line3("LD", r, r, 0)
-      END
+    | OPT.Nvar, OPT.Nvarpar:
+        o := n^.obj;
+        IF o^.linkadr = FPplus THEN
+          Line2("MOV", r, FP); Line2Imm("ADD", r, o^.adr)
+        ELSIF o^.linkadr = FPminus THEN
+          Line2("MOV", r, FP); Line2Imm("SUB", r, -o^.adr)
+        ELSE
+          LoadConst(r, o^.adr)
+        END;
+        IF o^.mode = OPT.VarPar THEN
+          ASSERT(o^.linkadr # DSabs);   (* a VAR param is never a global *)
+          Line3("LD", r, r, 0)
+        END
+    | OPT.Nfield:
+        (* field offsets are cell counts and can exceed imm4, so they go
+           through R3 rather than an immediate ADD *)
+        Addr(n^.left, r);
+        IF n^.obj^.adr # 0 THEN
+          LoadConst(R3, n^.obj^.adr);
+          Line2("ADD", r, R3)
+        END
+    | OPT.Nindex:
+        (* index first: Addr(base) clobbers R0, so the index waits on the
+           stack; the element size is in cells, which is the point of model D *)
+        Expr(n^.right);
+        Push(R0);
+        Addr(n^.left, r);
+        Pop(R1);
+        IF n^.typ^.size # 1 THEN
+          LoadConst(R0, n^.typ^.size);
+          Line2("MUL", R1, R0)
+        END;
+        Line2("ADD", r, R1)
     ELSE
       Unsupported("lvalue", n)
     END
@@ -257,7 +288,8 @@ MODULE OPV16;
     CASE n^.class OF
     | OPT.Nconst:
         LoadConst(R0, OPM.Longint(n^.conval^.intval))
-    | OPT.Nvar, OPT.Nvarpar:
+    | OPT.Nvar, OPT.Nvarpar, OPT.Nfield, OPT.Nindex:
+        IF ~IsScalar(n^.typ) THEN Unsupported("aggregate value", n); RETURN END;
         Addr(n, R2);
         Line3("LD", R0, R2, 0)
     | OPT.Nmop:
@@ -380,6 +412,7 @@ MODULE OPV16;
       | OPT.Ninittd:
       | OPT.Nassign:
           IF n^.subcl = OPT.assign THEN
+            IF ~IsScalar(n^.left^.typ) THEN Unsupported("aggregate assignment", n); RETURN END;
             Expr(n^.right);
             Push(R0);
             Addr(n^.left, R2);
@@ -476,6 +509,7 @@ MODULE OPV16;
       (* parameters live in the same scope tree and were already given an
          FP+ slot by AssignFrame; only the rest are locals *)
       IF (o^.mode = OPT.Var) & (o^.linkadr # FPplus) THEN
+        OPT.TypSize(o^.typ);
         INC(curLocals);
         o^.adr := -curLocals;
         o^.linkadr := FPminus
