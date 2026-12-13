@@ -612,13 +612,25 @@ MODULE OPV16;
 (* ---- frames ------------------------------------------------------------ *)
 
   PROCEDURE Prologue(locals: INTEGER);
+    VAR i: INTEGER;
   BEGIN
     Line2Imm("SUB", SP, 1);
     Line3("ST", LR, SP, 0);
     Line2Imm("SUB", SP, 1);
     Line3("ST", FP, SP, 0);
     Line2("MOV", FP, SP);
-    IF locals > 0 THEN Line2Imm("SUB", SP, locals) END
+    IF locals > 0 THEN
+      Line2Imm("SUB", SP, locals);
+      (* Zero the locals. A reused frame cell - recursion, or a callee that
+         took the same cells - otherwise still holds whatever pointer the
+         previous occupant put there, and a conservative scan keeps that
+         object alive for as long as this frame lives. *)
+      i := 1;
+      WHILE i <= locals DO
+        Line3("ST", ZERO, FP, -i);
+        INC(i)
+      END
+    END
   END Prologue;
 
   PROCEDURE Epilogue;
