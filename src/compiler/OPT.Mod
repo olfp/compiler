@@ -244,6 +244,17 @@ END IntSize;
 PROCEDURE IntType*(size: LONGINT): Struct;
 (* Selects smallest standard integer type for given size in bytes *)
 BEGIN
+  IF OPM.Model[0] = 'D' THEN
+    (* In the cell model a type's size is a cell count, so comparing bytes
+       needed against typ.size is meaningless: SHORTINT, INTEGER and LONGINT
+       are 8, 16 and 32 bits wide whatever they occupy. Compare against the
+       widths instead, or 1234 becomes a LONGINT and cannot be assigned to an
+       INTEGER. *)
+    IF size <= 1 THEN RETURN int8typ END;
+    IF size <= 2 THEN RETURN int16typ END;
+    IF size <= 4 THEN RETURN int32typ END;
+    RETURN int64typ
+  END;
   IF size <= int8typ.size  THEN RETURN int8typ  END;
   IF size <= int16typ.size THEN RETURN int16typ END;
   IF size <= int32typ.size THEN RETURN int32typ END;

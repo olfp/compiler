@@ -83,19 +83,38 @@ MODULE Compiler;  (* J. Templ 3.2.95 *)
     OPT.adrtyp.idfp := OPT.adrtyp.form;
     OPM.FPrint(OPT.adrtyp.idfp, OPT.adrtyp.size);
 
-    adrinttyp := OPT.IntType(OPM.AddressSize);
+    IF OPM.Model[0] = 'D' THEN
+      (* In the cell model every one of these types occupies a single cell, so
+         selecting them by size makes ShortintSize, IntegerSize and AddressSize
+         indistinguishable - INTEGER would become the 8-bit type and 128 would
+         not fit it. Select by name instead. *)
+      adrinttyp := OPT.int16typ;
+      OPT.sinttyp := OPT.int8typ;
+      OPT.inttyp  := OPT.int16typ;
+      OPT.linttyp := OPT.int32typ;
+      (* INT8/INT16/INT32/INT64 are created with byte sizes (OPT.Mod EnterTyp).
+         In the cell model those are cell counts: an INTEGER is one cell and a
+         LONGINT two, or every record and every widening decision is doubled. *)
+      OPT.int8typ.size  := OPM.ShortintSize;
+      OPT.int16typ.size := OPM.IntegerSize;
+      OPT.int32typ.size := OPM.LongintSize;
+      OPT.int64typ.size := OPM.LongintSize * 2;
+      OPT.set32typ.size := 2;
+      OPT.set64typ.size := 4
+    ELSE
+      adrinttyp := OPT.IntType(OPM.AddressSize);
+      OPT.sinttyp := OPT.IntType(OPM.ShortintSize);
+      OPT.inttyp  := OPT.IntType(OPM.IntegerSize);
+      OPT.linttyp := OPT.IntType(OPM.LongintSize)
+    END;
     OPT.adrtyp.strobj := adrinttyp.strobj;
-
-    OPT.sinttyp := OPT.IntType(OPM.ShortintSize);
-    OPT.inttyp  := OPT.IntType(OPM.IntegerSize);
-    OPT.linttyp := OPT.IntType(OPM.LongintSize);
 
     OPT.sintobj.typ   := OPT.sinttyp;
     OPT.intobj.typ    := OPT.inttyp;
     OPT.lintobj.typ   := OPT.linttyp;
 
     CASE OPM.SetSize OF
-    |4:  OPT.settyp := OPT.set32typ
+    |4, 2:  OPT.settyp := OPT.set32typ   (* 2 cells is the 32-bit set in model D *)
     ELSE OPT.settyp := OPT.set64typ
     END;
     OPT.setobj.typ := OPT.settyp;

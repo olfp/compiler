@@ -450,6 +450,12 @@ MODULE OPV16;
         | OPS.minus:
             IF w = 2 THEN NegPair ELSE Line1("NEG", R0) END
         | OPS.not:   Line2Imm("XOR", R0, 0)   (* XOR imm is a bit index *)
+        | OPT.val:
+            (* SYSTEM.VAL(T, x) between equal-width types: nothing to emit.
+               ADDRESS -> INTEGER is the case this exists for. *)
+            IF w # l^.typ^.size THEN
+              Unsupported("VAL between different widths", n)
+            END
         | OPT.conv:
             (* INTEGER -> LONGINT is a sign extension; the narrowing direction
                keeps R0 and leaves the range check to the runtime, which this
