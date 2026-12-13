@@ -52,7 +52,7 @@ MODULE OPV16;
   IMPORT OPT, OPM, OPS;
 
   CONST
-    R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4;
+    R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4; R5 = 5;
     FP = 12; SP = 13; LR = 14;
     (* object^.linkadr, which the C backend uses for its own purposes *)
     DSabs = 1; FPplus = 2; FPminus = 3;
@@ -165,8 +165,8 @@ MODULE OPV16;
     VAR diff, t, f, e: INTEGER;
   BEGIN
     diff := NewLabel(); t := NewLabel(); f := NewLabel(); e := NewLabel();
-    Line2("MOV", R3, a);
-    Line2("XOR", R3, b);
+    Line2("MOV", R5, a);
+    Line2("XOR", R5, b);
     Branch("JN", diff);
     Line2("SUB", a, b);
     Branch("JN", t);
@@ -219,6 +219,100 @@ MODULE OPV16;
   BEGIN Line3("LD", r, SP, 0); Line2Imm("ADD", SP, 1)
   END Pop;
 
+  (* A LONGINT is two cells. Push2 puts low then high, so the high half ends
+     up on top; Pop2To takes them back in the opposite order. *)
+  PROCEDURE Push2;
+  BEGIN Push(R0); Push(R1)
+  END Push2;
+
+  PROCEDURE Pop2To(low, high: INTEGER);
+  BEGIN Pop(high); Pop(low)
+  END Pop2To;
+
+  (* right + left into R0:R1, right in R0:R1, left in R2:R3. There is no ADC,
+     so the carry out of the low half is carried by a branch on C. *)
+  PROCEDURE AddPair;
+    VAR c, n: INTEGER;
+  BEGIN
+    c := NewLabel(); n := NewLabel();
+    Line2("ADD", R0, R2);
+    Branch("JC", c);
+    Jump(n);
+    Label(c); Line2Imm("ADD", R1, 1);
+    Label(n); Line2("ADD", R1, R3)
+  END AddPair;
+
+  PROCEDURE SubPair;
+    VAR b, n: INTEGER;
+  BEGIN
+    b := NewLabel(); n := NewLabel();
+    Line2("SUB", R2, R0);
+    Branch("JC", b);
+    Jump(n);
+    Label(b); Line2Imm("SUB", R3, 1);
+    Label(n); Line2("SUB", R3, R1);
+    Line2("MOV", R0, R2);
+    Line2("MOV", R1, R3)
+  END SubPair;
+
+  PROCEDURE NegPair;
+    VAR d: INTEGER;
+  BEGIN
+    d := NewLabel();
+    Line1("INV", R0);
+    Line1("INV", R1);
+    Line2Imm("ADD", R0, 1);
+    Branch("JNC", d);
+    Line2Imm("ADD", R1, 1);
+    Label(d)
+  END NegPair;
+
+  (* 32-bit signed compare, left in R2:R3 and right in R0:R1. Differing high
+     halves decide it on their own - the signed high compare cannot overflow
+     when the signs differ. Equal highs fall through to an unsigned compare of
+     the low halves, where C is the borrow. *)
+  PROCEDURE LessPair(aLo, aHi, bLo, bHi: INTEGER);
+    VAR eq, done: INTEGER;
+  BEGIN
+    eq := NewLabel(); done := NewLabel();
+    Line2("CMP", aHi, bHi);
+    Branch("JZ", eq);
+    Less(aHi, bHi);
+    Jump(done);
+    Label(eq);
+    Line2("CMP", aLo, bLo);
+    BoolOf("JC");
+    Label(done)
+  END LessPair;
+
+  PROCEDURE EqlPair(aLo, aHi, bLo, bHi: INTEGER);
+    VAR ne, done: INTEGER;
+  BEGIN
+    ne := NewLabel(); done := NewLabel();
+    Line2("CMP", aHi, bHi);
+    Branch("JNZ", ne);
+    Line2("CMP", aLo, bLo);
+    Branch("JNZ", ne);
+    LineImm("LDI", 1);
+    Jump(done);
+    Label(ne);
+    LineImm("LDI", 0);
+    Label(done)
+  END EqlPair;
+
+  (* Load a 32-bit constant into R0:R1. The high half is loaded first because
+     LoadConst always goes through R0. *)
+  PROCEDURE LoadPair(v: LONGINT);
+    VAR lo, hi: LONGINT;
+  BEGIN
+    (* floor division, not truncation: -1 must become 0xFFFF:0xFFFF, and
+       truncating would give 0x0000:0xFFFF, which is +65535 *)
+    lo := Norm(v);
+    hi := (v - lo) DIV 10000H;
+    LoadConst(R1, hi);
+    LoadConst(R0, lo)
+  END LoadPair;
+
 (* ---- lvalues and expressions ------------------------------------------- *)
 
   (* only scalars can live in R0; a record, array or string value is not a
@@ -232,6 +326,7 @@ MODULE OPV16;
   END IsScalar;
 
   PROCEDURE^ Expr(n: OPT.Node);
+  PROCEDURE^ ExprWide(n: OPT.Node; w: LONGINT);
   PROCEDURE^ Call(n: OPT.Node);
 
   (* Address of an lvalue into r. A DS-absolute object loads its offset; a
@@ -281,45 +376,102 @@ MODULE OPV16;
     END
   END Addr;
 
+  (* Expression convention: the value in R0, plus R1 for a LONGINT. A binary
+     operator evaluates the left operand, pushes it, evaluates the right one,
+     and pops the left into R2:R3, so the result can stay in R0:R1. *)
   PROCEDURE Expr(n: OPT.Node);
-    VAR l, r: OPT.Node;
+    VAR l, r: OPT.Node; w: LONGINT;
   BEGIN
     ASSERT(n # NIL);
+    w := n^.typ^.size;
     CASE n^.class OF
     | OPT.Nconst:
-        LoadConst(R0, OPM.Longint(n^.conval^.intval))
+        IF w = 2 THEN LoadPair(OPM.Longint(n^.conval^.intval))
+        ELSE LoadConst(R0, OPM.Longint(n^.conval^.intval))
+        END
     | OPT.Nvar, OPT.Nvarpar, OPT.Nfield, OPT.Nindex:
         IF ~IsScalar(n^.typ) THEN Unsupported("aggregate value", n); RETURN END;
         Addr(n, R2);
-        Line3("LD", R0, R2, 0)
+        Line3("LD", R0, R2, 0);
+        IF w = 2 THEN Line3("LD", R1, R2, 1) END
     | OPT.Nmop:
         l := n^.left;
         Expr(l);
         CASE n^.subcl OF
-        | OPS.minus: Line1("NEG", R0)
+        | OPS.minus:
+            IF w = 2 THEN NegPair ELSE Line1("NEG", R0) END
         | OPS.not:   Line2Imm("XOR", R0, 0)   (* XOR imm is a bit index *)
+        | OPT.conv:
+            (* INTEGER -> LONGINT is a sign extension; the narrowing direction
+               keeps R0 and leaves the range check to the runtime, which this
+               slice does not have *)
+            IF (w = 2) & (l^.typ^.size = 1) THEN
+              Line2("MOV", R1, R0);
+              Line2Imm("SRA", R1, 15)
+            END
         ELSE Unsupported("unary operator", n)
         END
     | OPT.Ndop:
         l := n^.left; r := n^.right;
-        Expr(l); Push(R0); Expr(r); Pop(R1);   (* R1 = left, R0 = right *)
-        CASE n^.subcl OF
-        | OPS.plus:  Line2("ADD", R0, R1)
-        | OPS.times: Line2("MUL", R0, R1)
-        | OPS.minus: Line2("SUB", R1, R0); Line2("MOV", R0, R1)
-        | OPS.eql:   Line2("CMP", R1, R0); BoolOf("JZ")
-        | OPS.neq:   Line2("CMP", R1, R0); BoolOf("JNZ")
-        | OPS.lss:   Less(R1, R0)
-        | OPS.gtr:   Less(R0, R1)
-        | OPS.leq:   Less(R0, R1); Line2Imm("XOR", R0, 0)
-        | OPS.geq:   Less(R1, R0); Line2Imm("XOR", R0, 0)
-        ELSE Unsupported("binary operator", n)
+        w := l^.typ^.size;
+        IF r^.typ^.size > w THEN w := r^.typ^.size END;
+        ExprWide(l, w);
+        IF w = 2 THEN Push2 ELSE Push(R0) END;
+        ExprWide(r, w);
+        IF w = 2 THEN Pop2To(R2, R3) ELSE Pop(R2) END;
+        IF w = 2 THEN
+          CASE n^.subcl OF
+          | OPS.plus:  AddPair
+          | OPS.minus: SubPair
+          | OPS.eql:   EqlPair(R2, R3, R0, R1)
+          | OPS.neq:   EqlPair(R2, R3, R0, R1); Line2Imm("XOR", R0, 0)
+          | OPS.lss:   LessPair(R2, R3, R0, R1)
+          | OPS.gtr:   LessPair(R0, R1, R2, R3)
+          | OPS.leq:   LessPair(R0, R1, R2, R3); Line2Imm("XOR", R0, 0)
+          | OPS.geq:   LessPair(R2, R3, R0, R1); Line2Imm("XOR", R0, 0)
+          ELSE Unsupported("LONGINT operator", n)
+          END
+        ELSE
+          CASE n^.subcl OF
+          | OPS.plus:  Line2("ADD", R0, R2)
+          | OPS.times: Line2("MUL", R0, R2)
+          | OPS.minus: Line2("SUB", R2, R0); Line2("MOV", R0, R2)
+          | OPS.div:   Line2("MOV", R4, R0); Line2("MOV", R0, R2); Line2("DIV", R0, R4)
+          | OPS.mod:
+              (* no MOD instruction: r = a - (a DIV b) * b, which cannot
+                 overflow because r has the sign of a *)
+              Line2("MOV", R4, R0);
+              Line2("MOV", R0, R2);
+              Line2("DIV", R0, R4);
+              Line2("MUL", R4, R0);
+              Line2("SUB", R2, R4);
+              Line2("MOV", R0, R2)
+          | OPS.eql:   Line2("CMP", R2, R0); BoolOf("JZ")
+          | OPS.neq:   Line2("CMP", R2, R0); BoolOf("JNZ")
+          | OPS.lss:   Less(R2, R0)
+          | OPS.gtr:   Less(R0, R2)
+          | OPS.leq:   Less(R0, R2); Line2Imm("XOR", R0, 0)
+          | OPS.geq:   Less(R2, R0); Line2Imm("XOR", R0, 0)
+          ELSE Unsupported("binary operator", n)
+          END
         END
     | OPT.Ncall:
         Call(n)
     ELSE Unsupported("expression", n)
     END
   END Expr;
+
+  (* voc leaves implicit widening to the C compiler, so a one-cell value
+     assigned to or combined with a two-cell one arrives unextended. Sign
+     extension is MOV + SRA, which is what the conv node would have done. *)
+  PROCEDURE ExprWide(n: OPT.Node; w: LONGINT);
+  BEGIN
+    Expr(n);
+    IF (w = 2) & (n^.typ^.size = 1) THEN
+      Line2("MOV", R1, R0);
+      Line2Imm("SRA", R1, 15)
+    END
+  END ExprWide;
 
 (* ---- calls ------------------------------------------------------------- *)
 
@@ -354,6 +506,9 @@ MODULE OPV16;
         Push(R0)
       ELSE
         Expr(a);
+        IF a^.typ^.size = 2 THEN
+          Unsupported("LONGINT value parameter", n)
+        END;
         Push(R0)
       END;
       a := a^.link;
@@ -398,7 +553,7 @@ MODULE OPV16;
 (* ---- statements -------------------------------------------------------- *)
 
   PROCEDURE Stat(n: OPT.Node);
-    VAR endL, nextL, startL, savedExit: INTEGER;
+    VAR endL, nextL, startL, savedExit: INTEGER; w: LONGINT;
         ifNode: OPT.Node;
   BEGIN
     WHILE (n # NIL) & OPM.noerr DO
@@ -413,11 +568,13 @@ MODULE OPV16;
       | OPT.Nassign:
           IF n^.subcl = OPT.assign THEN
             IF ~IsScalar(n^.left^.typ) THEN Unsupported("aggregate assignment", n); RETURN END;
-            Expr(n^.right);
-            Push(R0);
+            w := n^.left^.typ^.size;
+            ExprWide(n^.right, w);
+            IF w = 2 THEN Push2 ELSE Push(R0) END;
             Addr(n^.left, R2);
-            Pop(R0);
-            Line3("ST", R0, R2, 0)
+            IF w = 2 THEN Pop2To(R0, R1) ELSE Pop(R0) END;
+            Line3("ST", R0, R2, 0);
+            IF w = 2 THEN Line3("ST", R1, R2, 1) END
           ELSE
             Unsupported("assignment form", n)
           END
@@ -510,7 +667,7 @@ MODULE OPV16;
          FP+ slot by AssignFrame; only the rest are locals *)
       IF (o^.mode = OPT.Var) & (o^.linkadr # FPplus) THEN
         OPT.TypSize(o^.typ);
-        INC(curLocals);
+        curLocals := curLocals + SHORT(o^.typ^.size);
         o^.adr := -curLocals;
         o^.linkadr := FPminus
       END;
