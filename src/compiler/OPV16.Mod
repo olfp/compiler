@@ -52,7 +52,9 @@ MODULE OPV16;
   IMPORT SYSTEM, OPT, OPM, OPS;
 
   CONST
-    R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4; R5 = 5; HEAP = 11;
+    R0 = 0; R1 = 1; R2 = 2; R3 = 3; R4 = 4; R5 = 5;
+    ZERO = 6;   (* always 0, so a popped cell can be cleared cheaply *)
+    HEAP = 11;
     FP = 12; SP = 13; LR = 14;
     (* object^.linkadr, which the C backend uses for its own purposes *)
     DSabs = 1; FPplus = 2; FPminus = 3;
@@ -245,8 +247,14 @@ MODULE OPV16;
   BEGIN Line2Imm("SUB", SP, 1); Line3("ST", r, SP, 0)
   END Push;
 
+  (* Popping clears the cell. A conservative collector scans the frame area,
+     and without this a dead temporary still reads as a pointer and keeps its
+     object alive until something else overwrites the cell. *)
   PROCEDURE Pop(r: INTEGER);
-  BEGIN Line3("LD", r, SP, 0); Line2Imm("ADD", SP, 1)
+  BEGIN
+    Line3("LD", r, SP, 0);
+    Line3("ST", ZERO, SP, 0);
+    Line2Imm("ADD", SP, 1)
   END Pop;
 
   (* A LONGINT is two cells. Push2 puts low then high, so the high half ends
@@ -1000,6 +1008,8 @@ MODULE OPV16;
     Line0(".org 0");
     WriteName(OPT.SelfName); OPM.WriteString("_body:"); OPM.WriteLn;
     moduleEnd := NewLabel();
+    LineImm("LDI", 0);
+    Line2("MOV", ZERO, R0);   (* the zero register, once per module *)
     IF OPM.mainprog IN OPM.Options THEN
       (* the entry module: run the body and halt *)
       Stat(prog);
