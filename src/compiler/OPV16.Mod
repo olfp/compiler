@@ -67,6 +67,13 @@ MODULE OPV16;
 
 (* ---- output ------------------------------------------------------------ *)
 
+  PROCEDURE WriteName(s: ARRAY OF CHAR);
+    VAR i: INTEGER; ch: CHAR;
+  BEGIN
+    i := 0;
+    WHILE (i < LEN(s)) & (s[i] # 0X) DO ch := s[i]; OPM.Write(ch); INC(i) END
+  END WriteName;
+
   PROCEDURE Line0(s: ARRAY OF CHAR);
   BEGIN OPM.WriteString(s); OPM.WriteLn
   END Line0;
@@ -97,16 +104,24 @@ MODULE OPV16;
   BEGIN OPM.WriteString(op); OPM.Write(" "); OPM.WriteInt(v); OPM.WriteLn
   END LineImm;
 
-  PROCEDURE WriteName(s: ARRAY OF CHAR);
-    VAR i: INTEGER; ch: CHAR;
+  (* A procedure is addressed as <defining module>__<name>: the exporting
+     module's name is the scope of the object, which for an imported procedure
+     is the module it was imported from. *)
+  PROCEDURE WriteProcName(obj: OPT.Object);
   BEGIN
-    i := 0;
-    WHILE (i < LEN(s)) & (s[i] # 0X) DO ch := s[i]; OPM.Write(ch); INC(i) END
-  END WriteName;
+    (* the rule voc's C backend uses (OPC.Ident): <module>_<name>, where an
+       imported object takes its module from GlbMod[-mnolev] and a local one
+       from the module being compiled *)
+    IF obj^.mnolev < 0 THEN WriteName(OPT.GlbMod[-obj^.mnolev].name)
+    ELSE WriteName(OPT.SelfName)
+    END;
+    OPM.Write("_");
+    WriteName(obj^.name)
+  END WriteProcName;
 
-  PROCEDURE LineSym(op: ARRAY OF CHAR; s: ARRAY OF CHAR);
-  BEGIN OPM.WriteString(op); OPM.Write(" "); WriteName(s); OPM.WriteLn
-  END LineSym;
+  PROCEDURE LineProc(op: ARRAY OF CHAR; obj: OPT.Object);
+  BEGIN OPM.WriteString(op); OPM.Write(" "); WriteProcName(obj); OPM.WriteLn
+  END LineProc;
 
   PROCEDURE Unsupported(what: ARRAY OF CHAR; n: OPT.Node);
   BEGIN
@@ -123,15 +138,19 @@ MODULE OPV16;
   BEGIN INC(nofLabels); RETURN nofLabels
   END NewLabel;
 
+  (* Labels are module-qualified: two modules are linked by concatenating their
+     assembly, so an unqualified L<n> would collide. *)
   PROCEDURE Label(l: INTEGER);
-  BEGIN OPM.Write("L"); OPM.WriteInt(l); OPM.WriteString(":"); OPM.WriteLn
+  BEGIN
+    WriteName(OPT.SelfName); OPM.Write("L"); OPM.WriteInt(l); OPM.WriteString(":"); OPM.WriteLn
   END Label;
 
   (* A delayed branch: the slot executes before the transfer. The traversal
      does not schedule work into slots yet, so the slot is a NOP. *)
   PROCEDURE Branch(cond: ARRAY OF CHAR; l: INTEGER);
   BEGIN
-    OPM.WriteString(cond); OPM.WriteString(" L"); OPM.WriteInt(l); OPM.WriteLn;
+    OPM.WriteString(cond); OPM.Write(" ");
+    WriteName(OPT.SelfName); OPM.Write("L"); OPM.WriteInt(l); OPM.WriteLn;
     Line0("NOP")
   END Branch;
 
@@ -518,7 +537,7 @@ MODULE OPV16;
     (* the target address is a symbol, so LDI resolves it; the assembler
        refuses a procedure above 0x3FFF, which is the right failure for a
        module that outgrew one code window *)
-    LineSym("LDI", proc^.name);
+    LineProc("LDI", proc);
     Line2("MOV", R4, R0);
     Line0("LINK");
     Line1("JMP", R4);
@@ -702,7 +721,7 @@ MODULE OPV16;
     IF curLocals > 15 THEN Unsupported("more than 15 locals", n) END;
     inProc := TRUE;
     OPM.WriteString("; procedure "); WriteName(n^.obj^.name); OPM.WriteLn;
-    WriteName(n^.obj^.name); OPM.WriteString(":"); OPM.WriteLn;
+    WriteProcName(n^.obj); OPM.WriteString(":"); OPM.WriteLn;
     Prologue(curLocals);
     Stat(n^.right);
     Epilogue;
