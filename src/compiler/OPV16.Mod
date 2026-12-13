@@ -365,7 +365,14 @@ MODULE OPV16;
         ELSIF o^.linkadr = FPminus THEN
           Line2("MOV", r, FP); Line2Imm("SUB", r, -o^.adr)
         ELSE
-          LoadConst(r, o^.adr)
+          (* static data is relocated at link time: the reference is
+             <module>_D+offset and the linker supplies the base, so two
+             modules no longer number their globals from 0 *)
+          OPM.WriteString("LWI ");
+          IF o^.mnolev < 0 THEN WriteName(OPT.GlbMod[-o^.mnolev].name)
+          ELSE WriteName(OPT.SelfName) END;
+          OPM.WriteString("_D+"); OPM.WriteInt(o^.adr); OPM.WriteLn;
+          IF r # 0 THEN Line2("MOV", r, R0) END
         END;
         IF o^.mode = OPT.VarPar THEN
           ASSERT(o^.linkadr # DSabs);   (* a VAR param is never a global *)
@@ -794,16 +801,38 @@ MODULE OPV16;
   END AdrAndSize;
 
   PROCEDURE Module*(prog: OPT.Node);
+    VAR i: INTEGER;
   BEGIN
     Line0("; ood16 OPV16 - generated, do not edit");
+    OPM.WriteString("; ood16 module "); WriteName(OPT.SelfName); OPM.WriteLn;
     OPM.WriteString("; ood16 datacells "); OPM.WriteInt(dataEnd); OPM.WriteLn;
     Line0(".org 0");
+    WriteName(OPT.SelfName); OPM.WriteString("_body:"); OPM.WriteLn;
     moduleEnd := NewLabel();
-    LoadConst(HEAP, dataEnd);   (* heap starts at the first free data cell *)
-    Stat(prog);
-    Label(moduleEnd);
-    Line0("HLT");
-    EmitDecls(prog^.left)
+    IF OPM.mainprog IN OPM.Options THEN
+      (* the entry module: run the body and halt *)
+      Stat(prog);
+      Label(moduleEnd);
+      Line0("HLT")
+    ELSE
+      (* a library body is called by the linker before the entry body, so it
+         needs a frame and a return instead of a halt *)
+      curParams := 0; curLocals := 0; inProc := TRUE;
+      Prologue(0);
+      Stat(prog);
+      Label(moduleEnd);
+      Epilogue;
+      inProc := FALSE
+    END;
+    EmitDecls(prog^.left);
+    (* static data: the linker collects this block and places it at this
+       module's base *)
+    IF dataEnd > 0 THEN
+      Line0("; ood16 data begin");
+      i := 0;
+      WHILE i < dataEnd DO Line0(".word 0"); INC(i) END;
+      Line0("; ood16 data end")
+    END
   END Module;
 
 END OPV16.
