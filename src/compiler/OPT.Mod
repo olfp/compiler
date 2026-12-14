@@ -241,6 +241,18 @@ BEGIN
   RETURN bytes
 END IntSize;
 
+(* Width of an integer type in bytes, independent of how many cells it
+   occupies. Needed for the symbol file, where only this width distinguishes
+   INT8/16/32/64 - in the cell model their sizes collide. *)
+PROCEDURE IntBytes*(t: Struct): LONGINT;
+BEGIN
+  IF t = int8typ THEN RETURN 1
+  ELSIF t = int16typ THEN RETURN 2
+  ELSIF t = int32typ THEN RETURN 4
+  ELSE RETURN 8
+  END
+END IntBytes;
+
 PROCEDURE IntType*(size: LONGINT): Struct;
 (* Selects smallest standard integer type for given size in bytes *)
 BEGIN
@@ -1296,7 +1308,13 @@ END Import;
     VAR strobj: Object;
   BEGIN
     IF (typ^.ref < expCtxt.ref) THEN OPM.SymWInt(-typ^.ref);
-      IF typ.ref IN {Int, Set} THEN OPM.SymWInt(typ.size) END
+      IF typ.ref IN {Int, Set} THEN
+        IF (typ.ref = Int) & (OPM.Model[0] = 'D') THEN
+          OPM.SymWInt(IntBytes(typ))   (* width, not cell size: 1 and 1 collide *)
+        ELSE
+          OPM.SymWInt(typ.size)
+        END
+      END
     ELSE
       OPM.SymWInt(Sstruct);
       typ^.ref := expCtxt.ref; INC(expCtxt.ref);
