@@ -62,6 +62,7 @@ MODULE OPV16;
   CONST
     MaxDesc = 16;
     MaxBitWords = 16;        (* 256 cells of pointer map per type *)
+    MaxStrings = 64;         (* string literals kept in module data *)
 
   VAR
     dataEnd: LONGINT;    (* cells reserved for module-level variables *)
@@ -72,6 +73,9 @@ MODULE OPV16;
     descWords: ARRAY MaxDesc OF INTEGER;
     descBits: ARRAY MaxDesc, MaxBitWords OF INTEGER;
     nDesc: INTEGER;
+    strNode: ARRAY MaxStrings OF OPT.Node;
+    strLen: ARRAY MaxStrings OF INTEGER;
+    nStr: INTEGER;
     nofLabels: INTEGER;  (* label counter *)
     exitLabel: INTEGER;  (* target of EXIT, 0 when no loop is open *)
     curParams, curLocals: INTEGER;
@@ -259,6 +263,14 @@ MODULE OPV16;
     IF r # 0 THEN Line2("MOV", r, R0) END
   END LoadConst;
 
+  (* Address of a cell in this module's static data, relocated by the linker. *)
+  PROCEDURE StaticAddr(r: INTEGER; off: LONGINT);
+  BEGIN
+    OPM.WriteString("LWI ");
+    WriteName(OPT.SelfName); OPM.WriteString("_D+"); OPM.WriteInt(off); OPM.WriteLn;
+    IF r # 0 THEN Line2("MOV", r, R0) END
+  END StaticAddr;
+
   PROCEDURE Push(r: INTEGER);
   BEGIN Line2Imm("SUB", SP, 1); Line3("ST", r, SP, 0)
   END Push;
@@ -410,7 +422,12 @@ MODULE OPV16;
           OPM.WriteString("_D+"); OPM.WriteInt(o^.adr); OPM.WriteLn;
           IF r # 0 THEN Line2("MOV", r, R0) END
         END;
-        IF o^.mode = OPT.VarPar THEN
+        (* A VAR parameter's cell holds the address of the actual. A value
+           open-array parameter (ARRAY OF CHAR) is also passed as one address
+           cell, so indexing it must load that pointer, not the cell's own
+           address. *)
+        IF (o^.mode = OPT.VarPar) OR
+           ((o^.typ # NIL) & (o^.typ^.comp = OPT.DynArr) & (o^.linkadr = FPplus)) THEN
           ASSERT(o^.linkadr # DSabs);   (* a VAR param is never a global *)
           Line3("LD", r, r, 0)
         END
@@ -599,7 +616,21 @@ MODULE OPV16;
     (* actuals left to right; a VAR parameter is passed by address *)
     a := n^.right; f := proc^.link;
     WHILE a # NIL DO
-      IF (f # NIL) & (f^.mode = OPT.VarPar) THEN
+      IF (f # NIL) & (f^.typ # NIL) & (f^.typ^.comp = OPT.DynArr) THEN
+        (* Open arrays travel as one DS address cell (no hidden length yet;
+           the library treats ARRAY OF CHAR as NUL-terminated). A string
+           literal points at its static copy in this module's data. *)
+        IF (a^.class = OPT.Nconst) & (a^.typ # NIL) &
+           (a^.typ^.form = OPT.String) THEN
+          StaticAddr(R0, OPM.Longint(a^.conval^.intval))
+        ELSIF a^.class IN {OPT.Nvar, OPT.Nvarpar, OPT.Nfield, OPT.Nderef, OPT.Nindex} THEN
+          Addr(a, R2);
+          Line2("MOV", R0, R2)
+        ELSE
+          Unsupported("open array actual", a)
+        END;
+        Push(R0)
+      ELSIF (f # NIL) & (f^.mode = OPT.VarPar) THEN
         Addr(a, R2);
         Line2("MOV", R0, R2);
         Push(R0)
@@ -1000,6 +1031,36 @@ MODULE OPV16;
     END
   END EmitDecls;
 
+  (* Give every string literal in the module a static copy in DS, after the
+     descriptors. The node's conval.intval stores the module-relative offset. *)
+  PROCEDURE CollectStrings(n: OPT.Node);
+    VAR i: INTEGER; ext: OPT.ConstExt;
+  BEGIN
+    IF n # NIL THEN
+      IF (n^.class = OPT.Nconst) & (n^.typ # NIL) & (n^.typ^.form = OPT.String) &
+         (n^.conval # NIL) & (n^.conval^.intval = OPM.ConstNotAlloc) &
+         (n^.conval^.ext # NIL) THEN
+        ext := n^.conval^.ext;
+        i := 0;
+        WHILE (i < OPS.MaxStrLen - 1) & (ext^[i] # 0X) DO INC(i) END;
+        INC(i);                             (* include the NUL cell *)
+        IF nStr >= MaxStrings THEN
+          OPM.LogWStr("OPV16: more than 64 string literals"); OPM.LogWLn;
+          OPM.noerr := FALSE
+        ELSE
+          strNode[nStr] := n;
+          strLen[nStr] := i;
+          n^.conval^.intval := dataEnd;
+          INC(dataEnd, i);
+          INC(nStr)
+        END
+      END;
+      CollectStrings(n^.left);
+      CollectStrings(n^.right);
+      CollectStrings(n^.link)
+    END
+  END CollectStrings;
+
 (* ---- entry points the compiler calls ----------------------------------- *)
 
   PROCEDURE Init*;
@@ -1034,8 +1095,10 @@ MODULE OPV16;
   END AdrAndSize;
 
   PROCEDURE Module*(prog: OPT.Node);
-    VAR i, k: INTEGER; v: LONGINT;
+    VAR i, j, k: INTEGER; v: LONGINT;
   BEGIN
+    nStr := 0;
+    CollectStrings(prog);
     Line0("; ood16 OPV16 - generated, do not edit");
     OPM.WriteString("; ood16 module "); WriteName(OPT.SelfName); OPM.WriteLn;
     OPM.WriteString("; ood16 datacells "); OPM.WriteInt(dataEnd); OPM.WriteLn;
@@ -1075,6 +1138,17 @@ MODULE OPV16;
           IF v < 0 THEN v := v + 10000H END;   (* & is Boolean in Oberon *)
           OPM.WriteString(".word "); OPM.WriteInt(v); OPM.WriteLn;
           INC(k)
+        END;
+        INC(i)
+      END;
+      i := 0;
+      WHILE i < nStr DO
+        j := 0;
+        WHILE j < strLen[i] DO
+          OPM.WriteString(".word ");
+          OPM.WriteInt(ORD(strNode[i]^.conval^.ext^[j]));
+          OPM.WriteLn;
+          INC(j)
         END;
         INC(i)
       END;
