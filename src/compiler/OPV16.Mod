@@ -68,6 +68,7 @@ MODULE OPV16;
     dataEnd: LONGINT;    (* cells reserved for module-level variables *)
     varEnd: LONGINT;     (* cells used by variables, before descriptors *)
     descType: ARRAY MaxDesc OF OPT.Struct;
+    descBase: ARRAY MaxDesc OF OPT.Struct;  (* base record descriptor, NIL if none *)
     descAdr: ARRAY MaxDesc OF LONGINT;
     descSize: ARRAY MaxDesc OF LONGINT;
     descWords: ARRAY MaxDesc OF INTEGER;
@@ -298,6 +299,50 @@ MODULE OPV16;
   BEGIN Pop(high); Pop(low)
   END Pop2To;
 
+  (* Runtime trap through the ILL vector: NIO is the non-implemented-opcode
+     trap, and the trap code in R0 tells the handler which check failed. R0 is
+     only destroyed on the failing path, which never returns. *)
+  PROCEDURE Trap(code: INTEGER);
+  BEGIN
+    LineImm("LDI", code);
+    Line0("NIO")
+  END Trap;
+
+  (* R0 is a pointer: trap NIL when it is zero. The branch hops over the two
+     trap words; CMP leaves R0 untouched on the valid path. *)
+  PROCEDURE NilCheck;
+    VAR ok: INTEGER;
+  BEGIN
+    IF OPM.nilchk IN OPM.Options THEN
+      ok := NewLabel();
+      Line2Imm("CMP", R0, 0);
+      Branch("JNZ", ok);
+      Trap(1);
+      Label(ok)
+    END
+  END NilCheck;
+
+  (* The index is on top of the stack and must be in 0..hi-1. Pops it, checks
+     it, and pushes it back (cleared on the way through, for the collector). *)
+  PROCEDURE BoundsCheck(hi: LONGINT);
+    VAR nonneg, ok: INTEGER;
+  BEGIN
+    IF OPM.inxchk IN OPM.Options THEN
+      LoadConst(R3, hi);
+      Pop(R1);
+      nonneg := NewLabel(); ok := NewLabel();
+      Line2Imm("CMP", R1, 0);
+      Branch("JNN", nonneg);
+      Trap(2);
+      Label(nonneg);
+      Line2("CMP", R1, R3);
+      Branch("JN", ok);
+      Trap(2);
+      Label(ok);
+      Push(R1)
+    END
+  END BoundsCheck;
+
   (* right + left into R0:R1, right in R0:R1, left in R2:R3. There is no ADC,
      so the carry out of the low half is carried by a branch on C. *)
   PROCEDURE AddPair;
@@ -400,6 +445,72 @@ MODULE OPV16;
   PROCEDURE^ ExprWide(n: OPT.Node; w: LONGINT);
   PROCEDURE^ Call(n: OPT.Node);
 
+  (* A pointer guard's node type is the target pointer type; its descriptor is
+     for the record type behind it. *)
+  PROCEDURE GuardTarget(t: OPT.Struct): OPT.Struct;
+  BEGIN
+    IF (t # NIL) & (t^.form = OPT.Pointer) THEN RETURN t^.BaseTyp END;
+    RETURN t
+  END GuardTarget;
+
+  (* The helper expects two actuals on the stack: p first, target descriptor
+     second (the normal OPV16 call order). It drops both and returns p when the
+     descriptor chain reaches the target, else 0. *)
+  PROCEDURE CallTypeGuard;
+  BEGIN
+    Line0("LDI Rt_TypeGuard");
+    Line2("MOV", R4, R0);
+    Line0("LINK");
+    Line1("JMP", R4);
+    Line0("NOP")
+  END CallTypeGuard;
+
+  (* R0 holds a pointer. Nil-check it, then verify its dynamic type is the
+     target record type (or an extension of it). Leaves the pointer in R0. *)
+  PROCEDURE CheckGuard(target: OPT.Struct; n: OPT.Node);
+    VAR k, ok: INTEGER;
+  BEGIN
+    IF ~(OPM.typchk IN OPM.Options) THEN RETURN END;
+    k := DescOf(target);
+    IF k < 0 THEN Unsupported("type guard without a descriptor", n); RETURN END;
+    IF OPM.nilchk IN OPM.Options THEN NilCheck END;
+    Push(R0);
+    StaticAddr(R0, descAdr[k]);
+    Push(R0);
+    CallTypeGuard;
+    ok := NewLabel();
+    Line2Imm("CMP", R0, 0);
+    Branch("JNZ", ok);
+    Trap(3);
+    Label(ok)
+  END CheckGuard;
+
+  (* p IS T: NIL answers FALSE, otherwise ask the same descriptor-chain walk
+     used by guards and turn its pointer-or-zero result into 0/1. *)
+  PROCEDURE TypeIs(n: OPT.Node);
+    VAR l: OPT.Node; target: OPT.Struct; k: INTEGER;
+  BEGIN
+    l := n^.left;
+    IF (n^.obj = NIL) OR (n^.obj^.typ = NIL) OR
+       (l^.typ = NIL) OR (l^.typ^.form # OPT.Pointer) THEN
+      Unsupported("IS on this type", n); RETURN
+    END;
+    target := n^.obj^.typ;
+    IF (target # NIL) & (target^.form = OPT.Pointer) THEN target := target^.BaseTyp END;
+    IF (target = NIL) OR (target^.comp # OPT.Record) THEN
+      Unsupported("IS target is not a record", n); RETURN
+    END;
+    k := DescOf(target);
+    IF k < 0 THEN Unsupported("IS target without a descriptor", n); RETURN END;
+    Expr(l);
+    Push(R0);
+    StaticAddr(R0, descAdr[k]);
+    Push(R0);
+    CallTypeGuard;
+    Line2Imm("CMP", R0, 0);
+    BoolOf("JNZ")
+  END TypeIs;
+
   (* Address of an lvalue into r. A DS-absolute object loads its offset; a
      parameter or local is FP-relative; a VAR parameter is one more indirection,
      because the caller pushed the address, not the value. *)
@@ -434,10 +545,15 @@ MODULE OPV16;
           ASSERT(o^.linkadr # DSabs);   (* a VAR param is never a global *)
           Line3("LD", r, r, 0)
         END
+    | OPT.Nguard:
+        (* A pointer guard is a value, not a cell: let Expr check it. *)
+        Expr(n);
+        IF r # R0 THEN Line2("MOV", r, R0) END
     | OPT.Nderef:
         (* p^ : the value of p IS the address, so this designator's address is
            the pointer's value, not the pointer variable's own address *)
         Expr(n^.left);
+        NilCheck;
         IF r # R0 THEN Line2("MOV", r, R0) END
     | OPT.Nfield:
         (* field offsets are cell counts and can exceed imm4, so they go
@@ -452,6 +568,9 @@ MODULE OPV16;
            stack; the element size is in cells, which is the point of model D *)
         Expr(n^.right);
         Push(R0);
+        IF (n^.left^.typ # NIL) & (n^.left^.typ^.comp = OPT.Array) THEN
+          BoundsCheck(n^.left^.typ^.n)
+        END;
         Addr(n^.left, r);
         Pop(R1);
         IF n^.typ^.size # 1 THEN
@@ -482,12 +601,22 @@ MODULE OPV16;
         Addr(n, R2);
         Line3("LD", R0, R2, 0);
         IF w = 2 THEN Line3("LD", R1, R2, 1) END
+    | OPT.Nguard:
+        IF (n^.typ # NIL) & (n^.typ^.form = OPT.Pointer) THEN
+          Expr(n^.left);
+          CheckGuard(GuardTarget(n^.typ), n)
+        ELSE
+          Unsupported("record type guard", n)
+        END
     | OPT.Nmop:
         l := n^.left;
         IF n^.subcl = OPT.adr THEN
           (* SYSTEM.ADR(x): the address of the designator, not its value *)
           Addr(l, R0);
           RETURN
+        END;
+        IF n^.subcl = OPS.is THEN
+          TypeIs(n); RETURN
         END;
         Expr(l);
         CASE n^.subcl OF
@@ -781,8 +910,8 @@ MODULE OPV16;
             Unsupported("assignment form", n)
           END
       | OPT.Nifelse:
-          IF n^.subcl = OPT.assertfn THEN
-            Unsupported("ASSERT", n)
+          IF (n^.subcl = OPT.assertfn) & ~(OPM.assert IN OPM.Options) THEN
+            (* assertions disabled: emit nothing *)
           ELSE
             ifNode := n^.left;
             endL := NewLabel();
@@ -801,6 +930,27 @@ MODULE OPV16;
             IF n^.right # NIL THEN Stat(n^.right) END;
             Label(endL)
           END
+      | OPT.Nwith:
+          ifNode := n^.left;
+          endL := NewLabel();
+          WHILE ifNode # NIL DO
+            thenL := NewLabel(); falseL := NewLabel();
+            Expr(ifNode^.left);
+            Line2Imm("CMP", R0, 0);
+            Branch("JNZ", thenL);
+            LongJump(falseL);
+            Label(thenL);
+            Stat(ifNode^.right);
+            LongJump(endL);
+            Label(falseL);
+            ifNode := ifNode^.link
+          END;
+          IF n^.right # NIL THEN Stat(n^.right)
+          ELSIF n^.subcl = 0 THEN Trap(3)
+          END;
+          Label(endL)
+      | OPT.Ntrap:
+          Trap(4)
       | OPT.Nwhile:
           startL := NewLabel(); bodyL := NewLabel(); endL := NewLabel();
           savedExit := exitLabel; exitLabel := endL;
@@ -870,10 +1020,20 @@ MODULE OPV16;
     END
   END MarkCell;
 
+  PROCEDURE BaseOf(t: OPT.Struct): OPT.Struct;
+  BEGIN
+    IF (t # NIL) & (t^.BaseTyp # NIL) & (t^.BaseTyp # OPT.undftyp) &
+       (t^.BaseTyp^.comp = OPT.Record) THEN
+      RETURN t^.BaseTyp
+    END;
+    RETURN NIL
+  END BaseOf;
+
   PROCEDURE MarkType(t: OPT.Struct; at: LONGINT; d: INTEGER);
     VAR f: OPT.Object; i, n: LONGINT;
   BEGIN
     IF (t # NIL) & (t^.comp = OPT.Record) THEN
+      IF BaseOf(t) # NIL THEN MarkType(t^.BaseTyp, at, d) END;
       f := t^.link;
       WHILE (f # NIL) & (f^.mode = OPT.Fld) DO
         IF f^.typ^.form = OPT.Pointer THEN
@@ -899,7 +1059,7 @@ MODULE OPV16;
   END MarkType;
 
   PROCEDURE RegisterType(t: OPT.Struct);
-    VAR k, w: INTEGER; known: BOOLEAN;
+    VAR k, w: INTEGER; known: BOOLEAN; base: OPT.Struct;
   BEGIN
     known := FALSE;
     k := 0;
@@ -907,22 +1067,28 @@ MODULE OPV16;
       IF descType[k] = t THEN known := TRUE ELSE INC(k) END
     END;
     IF ~known THEN
+      (* the base record must have a descriptor too: the runtime walks this
+         chain for guards and IS tests *)
+      base := BaseOf(t);
+      IF (base # NIL) & (DescOf(base) < 0) THEN RegisterType(base) END;
       IF nDesc >= MaxDesc THEN
         OPM.LogWStr("OPV16: more than 16 allocated record types"); OPM.LogWLn;
         OPM.noerr := FALSE
       ELSE
+        k := nDesc;
         OPT.TypSize(t);
         (* a fresh map: compiling two modules in one voc run must not OR the
            second type's bits onto the first's *)
-        FOR w := 0 TO MaxBitWords - 1 DO descBits[nDesc, w] := 0 END;
-        descType[nDesc] := t;
-        descSize[nDesc] := t^.size;
-        descWords[nDesc] := SHORT((t^.size + 15) DIV 16);
-        IF descWords[nDesc] > MaxBitWords THEN
+        FOR w := 0 TO MaxBitWords - 1 DO descBits[k, w] := 0 END;
+        descType[k] := t;
+        descBase[k] := base;
+        descSize[k] := t^.size;
+        descWords[k] := SHORT((t^.size + 15) DIV 16);
+        IF descWords[k] > MaxBitWords THEN
           OPM.LogWStr("OPV16: object too large for its pointer map"); OPM.LogWLn;
           OPM.noerr := FALSE
         ELSE
-          MarkType(t, 0, nDesc)
+          MarkType(t, 0, k)
         END;
         INC(nDesc)
       END
@@ -946,6 +1112,15 @@ MODULE OPV16;
          (o^.typ^.form = OPT.Pointer) & (o^.typ^.BaseTyp # NIL) &
          (o^.typ^.BaseTyp^.comp = OPT.Record) THEN
         RegisterType(o^.typ^.BaseTyp)
+      END;
+      (* Type declarations need descriptors even when no variable of that
+         type exists, because a guard or IS test can name the type alone. *)
+      IF (o^.mode = OPT.Typ) & (o^.typ # NIL) THEN
+        IF o^.typ^.comp = OPT.Record THEN RegisterType(o^.typ)
+        ELSIF (o^.typ^.form = OPT.Pointer) & (o^.typ^.BaseTyp # NIL) &
+              (o^.typ^.BaseTyp^.comp = OPT.Record) THEN
+          RegisterType(o^.typ^.BaseTyp)
+        END
       END;
       (* a procedure's own scope; module-level objects point back at the module
          scope, so only follow procedure scopes *)
@@ -1093,7 +1268,8 @@ MODULE OPV16;
     ScanTypes(topScope^.right);
     FOR k := 0 TO nDesc - 1 DO
       descAdr[k] := dataEnd;
-      INC(dataEnd, 1 + descWords[k])
+      (* descriptor: [size, base descriptor, pointer bitmap words...] *)
+      INC(dataEnd, 2 + descWords[k])
     END
   END AdrAndSize;
 
@@ -1135,6 +1311,16 @@ MODULE OPV16;
       i := 0;
       WHILE i < nDesc DO
         OPM.WriteString(".word "); OPM.WriteInt(descSize[i]); OPM.WriteLn;
+        OPM.WriteString(".word ");
+        IF descBase[i] # NIL THEN
+          k := DescOf(descBase[i]);
+          IF k >= 0 THEN
+            WriteName(OPT.SelfName); OPM.WriteString("_D+"); OPM.WriteInt(descAdr[k])
+          ELSE OPM.WriteInt(0)
+          END
+        ELSE OPM.WriteInt(0)
+        END;
+        OPM.WriteLn;
         k := 0;
         WHILE k < descWords[i] DO
           v := descBits[i, k];
