@@ -299,13 +299,19 @@ MODULE OPV16;
   BEGIN Pop(high); Pop(low)
   END Pop2To;
 
-  (* Runtime trap through the ILL vector: NIO is the non-implemented-opcode
-     trap, and the trap code in R0 tells the handler which check failed. R0 is
-     only destroyed on the failing path, which never returns. *)
+  (* Runtime trap: push the trap code and call the linked Ood16_Trap helper.
+     The helper reports through the console and either returns to the resident
+     shell (when launched as a .EXE) or halts; keeping the call in normal mode
+     lets it honour the shell's R10:R11 far-return pair. *)
   PROCEDURE Trap(code: INTEGER);
   BEGIN
     LineImm("LDI", code);
-    Line0("NIO")
+    Push(R0);
+    Line0("LDI Ood16_Trap");
+    Line2("MOV", R4, R0);
+    Line0("LINK");
+    Line1("JMP", R4);
+    Line0("NOP")
   END Trap;
 
   (* R0 is a pointer: trap NIL when it is zero. The branch hops over the two
