@@ -248,17 +248,20 @@ MODULE OPV16;
   END Norm;
 
   (* Load any 16-bit value into r. Clobbers R0 unless r = 0, because LDI has no
-     destination field. *)
+     destination field. ISA revision B zero-extends LDI's 15-bit field, so one
+     LDI reaches 0x0000..0x7FFF; every higher pattern is the two-word recipe
+     LDI (x DIV 2) followed by MOV R0, R0 << 1 (+ 1 when odd). *)
   PROCEDURE LoadConst(r: INTEGER; v: LONGINT);
     VAR x: LONGINT;
   BEGIN
     x := Norm(v);
-    IF (x < 4000H) OR (x >= 0C000H) THEN
-      LineImm("LWI", x)
+    IF x <= 7FFFH THEN
+      LineImm("LDI", x)
     ELSE
-      LineImm("LDI", x MOD 4000H);
-      IF ((x DIV 4000H) MOD 2) = 1 THEN Line2Imm("OR", R0, 14) END;
-      IF (x DIV 8000H) = 1 THEN Line2Imm("OR", R0, 15) END
+      LineImm("LDI", x DIV 2);
+      IF (x MOD 2) # 0 THEN Line0("MOV R0, R0 << 1 + 1")
+      ELSE Line0("MOV R0, R0 << 1")
+      END
     END;
     IF r # 0 THEN Line2("MOV", r, R0) END
   END LoadConst;
